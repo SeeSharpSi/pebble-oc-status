@@ -223,7 +223,7 @@
         <textarea id="ocstatus_canned_replies" class="ocstatus-canned" spellcheck="true" placeholder="Continue&#10;Yes&#10;No"></textarea>
       </div>
     </fieldset>
-    <div class="actions"><button class="primary" id="ocstatusSave" type="button" disabled>Save watch settings</button></div>
+    <div class="actions"><button class="primary" id="ocstatusSave" type="button" disabled>Save watch settings</button><button id="ocstatusRetry" type="button" hidden>Retry loading</button></div>
     <p id="ocstatusFeedback" class="hint" role="status" aria-live="polite"></p>
   </section>
 
@@ -498,7 +498,7 @@
   const POLL_VALUES = [0, 10, 30, 60];
   const MARK_VALUES = [0, 300, 900, 1800, 3600, 7200, 86400];
   const SUBAGENT_VALUES = ['show', 'number', 'hide'];
-  const state = { ready: false, loaded: false, saving: false };
+  const state = { ready: false, loaded: false, loading: false, saving: false };
 
   const $ = id => document.getElementById(id);
 
@@ -514,8 +514,10 @@
     state.loaded = loaded;
     const controls = $('ocstatusControls');
     const save = $('ocstatusSave');
+    const retry = $('ocstatusRetry');
     if (controls) controls.disabled = !loaded;
     if (save) save.disabled = !loaded || state.saving;
+    if (retry) retry.hidden = loaded || state.loading || !state.ready;
   }
 
   function selectRadio(name, value) {
@@ -565,15 +567,15 @@
     };
   }
 
-  function sendToPkjs(message) {
+  function sendToPlugin(message) {
     return new Promise((resolve, reject) => {
       if (!Pebble || typeof Pebble.sendMessage !== 'function') {
-        reject(new Error('The phone app cannot deliver watch settings.'));
+        reject(new Error('The bundled plugin cannot load watch settings.'));
         return;
       }
       let result;
       try {
-        result = Pebble.sendMessage('pkjs', message);
+        result = Pebble.sendMessage('plugin', message);
       } catch (error) {
         reject(error);
         return;
@@ -581,27 +583,41 @@
       Promise.resolve(result).then(resolve, reject);
     }).then(reply => {
       if (!reply || typeof reply !== 'object') {
-        throw new Error('No response from OpenCode Status.');
+        throw new Error('No response from bundled plugin.');
       }
       if (reply.error) {
         throw new Error(typeof reply.error === 'string' ? reply.error :
-          reply.error.message || 'OpenCode Status rejected the settings request.');
+          reply.error.message || 'Bundled plugin rejected the settings request.');
       }
       return reply;
     });
   }
 
+  function notifyPkjsReload() {
+    if (typeof Pebble === 'undefined' || typeof Pebble.sendMessage !== 'function') return;
+    try {
+      const notification = Pebble.sendMessage('pkjs', { type: 'ocstatus_reload_settings' });
+      if (notification && typeof notification.then === 'function') {
+        notification.then(null, function () {});
+      }
+    } catch (ignored) {}
+  }
+
   function loadSettings() {
-    if (!state.ready || state.loaded) return;
+    if (!state.ready || state.loaded || state.loading) return;
+    state.loading = true;
+    setLoaded(false);
     feedback('Loading watch settings...');
-    sendToPkjs({ type: 'ocstatus_settings' }).then(settings => {
+    sendToPlugin({ type: 'ocstatus_settings' }).then(settings => {
       applySettings(settings);
+      state.loading = false;
       setLoaded(true);
       feedback('Watch settings loaded.');
     }).catch(error => {
+      state.loading = false;
       setLoaded(false);
       feedback(error && error.message ? error.message :
-        'Watch settings are unavailable. Reopen settings from the Pebble app.', true);
+        'Watch settings are unavailable. Retry loading or reopen settings.', true);
     });
   }
 
@@ -610,10 +626,11 @@
     state.saving = true;
     setLoaded(true);
     feedback('Saving watch settings...');
-    sendToPkjs({
+    sendToPlugin({
       type: 'ocstatus_save_settings',
       settings: collectSettings()
     }).then(saved => {
+      notifyPkjsReload();
       applySettings(saved);
       state.saving = false;
       setLoaded(true);
@@ -628,25 +645,26 @@
   function onReady(event) {
     if (state.ready) return;
     const target = event && event.target;
-    if (target && target !== 'pkjs') return;
+    if (target !== 'plugin') return;
     state.ready = true;
     loadSettings();
   }
 
   const save = $('ocstatusSave');
   if (save) save.addEventListener('click', saveSettings);
+  const retry = $('ocstatusRetry');
+  if (retry) retry.addEventListener('click', loadSettings);
   Pebble.addEventListener('ready', onReady);
   setLoaded(false);
 
-  // A page script added after the bridge fired ready, or a host that has no ready replay,
-  // still needs to ask for persisted settings before enabling Save.
+  // A page opened after the bundled plugin ready event needs the same persisted load.
   let earlyTargets = [];
   try {
     earlyTargets = typeof Pebble.readyTargets === 'function' ? Pebble.readyTargets() : [];
   } catch (error) {
     earlyTargets = [];
   }
-  if (Array.isArray(earlyTargets) && earlyTargets.indexOf('pkjs') !== -1) {
+  if (Array.isArray(earlyTargets) && earlyTargets.indexOf('plugin') !== -1) {
     state.ready = true;
     loadSettings();
   }

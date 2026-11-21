@@ -15,6 +15,7 @@ function harness(options = {}) {
   const sent = [];
   const storage = new Map();
   Object.keys(options.storage || {}).forEach((key) => storage.set(key, options.storage[key]));
+  let storageWrites = 0;
   const actions = [];
   const opened = [];
   const reads = [];
@@ -85,6 +86,7 @@ function harness(options = {}) {
       },
       setItem(key, value) {
         if (options.failStorageWrites) throw new Error('storage unavailable');
+        storageWrites++;
         storage.set(key, String(value));
       },
       removeItem(key) { storage.delete(key); }
@@ -99,6 +101,7 @@ function harness(options = {}) {
       if (name === './config-page.json') {
         return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'src', 'pkjs', 'config-page.json'), 'utf8'));
       }
+      if (name === '../common/watch-settings') return require('../src/common/watch-settings');
       throw new Error('Unexpected require: ' + name);
     },
     Promise,
@@ -122,7 +125,10 @@ function harness(options = {}) {
     entry[1].callback();
     return true;
   }
-  const savedSettings = JSON.parse((options.storage || {})['ocstatus.settings.v1'] || '{}');
+  let savedSettings = {};
+  try {
+    savedSettings = JSON.parse((options.storage || {})['ocstatus.settings.v1'] || '{}');
+  } catch (error) {}
   if (!options.deferStartup && !savedSettings.poll_rate) runTimerWithDelay(1500);
 
   function fire(category, item, envelope) {
@@ -191,7 +197,8 @@ function harness(options = {}) {
     setInstalled(value) { installed = value; },
     setPlugins(value) { plugins = value; },
     reads,
-    storage
+    storage,
+    get writeCount() { return storageWrites; }
   };
 }
 
@@ -2032,6 +2039,65 @@ test('configmessage reports failed settings persistence and restores in-memory s
     respond(value) { replied = value; }
   });
   assert.equal(replied.only_action, 0);
+});
+
+test('watch starts from stored preferences and reload message reads newest record without writing', () => {
+  const h = harness({
+    storage: {
+      'ocstatus.settings.v1': JSON.stringify({
+        poll_rate: 10, only_action: 1, subagents: 'hide', mark_read_after: 300,
+        canned_replies: ['Keep me']
+      })
+    }
+  });
+  h.handlers.showConfiguration();
+  let page = decodeURIComponent(h.opened[0].slice(h.opened[0].indexOf(',') + 1));
+  assert.match(page, /var injectedRate = Number\('10'\)/);
+  assert.match(page, /var injectedSubagents = 'hide'/);
+  assert.match(page, /Keep me/);
+
+  const latest = {
+    poll_rate: 60, only_action: 0, subagents: 'number', mark_read_after: 900,
+    canned_replies: ['New from plugin']
+  };
+  h.storage.set('ocstatus.settings.v1', JSON.stringify(latest));
+  const writesBefore = h.writeCount;
+  let response = null;
+  h.handlers.configmessage({
+    data: { type: 'ocstatus_reload_settings' },
+    respond(value) { response = value; }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(response)), latest);
+  assert.equal(h.writeCount, writesBefore, 'reload never repersists stale in-memory settings');
+  h.handlers.showConfiguration();
+  page = decodeURIComponent(h.opened[1].slice(h.opened[1].indexOf(',') + 1));
+  assert.match(page, /var injectedRate = Number\('60'\)/);
+  assert.match(page, /var injectedSubagents = 'number'/);
+  assert.match(page, /New from plugin/);
+
+  const reopenedApp = harness({ storage: Object.fromEntries(h.storage) });
+  reopenedApp.handlers.showConfiguration();
+  page = decodeURIComponent(reopenedApp.opened[0].slice(reopenedApp.opened[0].indexOf(',') + 1));
+  assert.match(page, /var injectedRate = Number\('60'\)/);
+  assert.match(page, /New from plugin/);
+});
+
+test('corrupt shared settings fail reload and save without overwriting the record', () => {
+  const h = harness({ storage: { 'ocstatus.settings.v1': '{corrupt' } });
+  let response = null;
+  h.handlers.configmessage({
+    data: { type: 'ocstatus_reload_settings' },
+    respond(value) { response = value; }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(response)), {
+    error: 'watch settings could not be reloaded'
+  });
+  h.handlers.configmessage({
+    data: { type: 'ocstatus_save_settings', settings: { poll_rate: 60 } },
+    respond(value) { response = value; }
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(response)), { error: 'settings could not be saved' });
+  assert.equal(h.storage.get('ocstatus.settings.v1'), '{corrupt');
 });
 
 test('manual polling reads recent replies at most once a minute only when opted in', async () => {

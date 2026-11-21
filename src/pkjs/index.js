@@ -29,9 +29,8 @@ var KNOWN_MAX_AGE_SEC = 12 * 60 * 60;
 var SOURCE_READ_TIMEOUT_MS = 25000;
 var SOURCE_READ_CACHE_MS = 10000;
 var STARTUP_DETAIL_FALLBACK_MS = 1500;
-var MAX_CANNED_REPLIES = 8;
-var CANNED_REPLY_MAX_LEN = 80;
-var DEFAULT_CANNED_REPLIES = ['Continue', 'Yes', 'No', 'Run tests'];
+var WatchSettings = require('../common/watch-settings');
+var MAX_CANNED_REPLIES = WatchSettings.MAX_CANNED_REPLIES;
 
 var FLAG_RUNNING = 0x01;
 var FLAG_ATTENTION = 0x02;
@@ -44,21 +43,17 @@ var FLAG_SUBAGENTS_RUNNING = 0x40;
 var KEY_UNVIEWED = 'ocstatus.unviewed.v1';
 var KEY_VIEWED_REPLY = 'ocstatus.viewedReply.v1';
 var KEY_KNOWN = 'ocstatus.known.v1';
-var KEY_SETTINGS = 'ocstatus.settings.v1';
 var KEY_REPLY_LAUNCH = 'ocstatus.replyLaunch.v1';
 var KEY_REPLY_ALERTS_ENABLED = 'ocstatus.replyAlerts.enabled.v1';
 var REPLY_ALERTS_MIN_INTERVAL_MS = 60 * 1000;
 var CONFIG_PAGE = require('./config-page.json').html;
 
-var SAVED_SETTINGS = readObject(KEY_SETTINGS, {});
-var SAVED_POLL_RATE = Number(SAVED_SETTINGS.poll_rate);
-if ([0, 10, 30, 60].indexOf(SAVED_POLL_RATE) === -1) SAVED_POLL_RATE = 0;
-var MARK_READ_AFTER_VALUES = [0, 300, 900, 1800, 3600, 7200, 86400];
-var SAVED_MARK_READ_AFTER = Number(SAVED_SETTINGS.mark_read_after);
-if (MARK_READ_AFTER_VALUES.indexOf(SAVED_MARK_READ_AFTER) === -1) SAVED_MARK_READ_AFTER = 0;
-var SAVED_CANNED_REPLIES = SAVED_SETTINGS.canned_replies === undefined ?
-  DEFAULT_CANNED_REPLIES.slice() : normalizeCannedReplies(SAVED_SETTINGS.canned_replies);
-var SAVED_SUBAGENTS = normalizeSubagents(SAVED_SETTINGS.subagents);
+var SAVED_SETTINGS;
+try {
+  SAVED_SETTINGS = WatchSettings.read(localStorage);
+} catch (settingsReadError) {
+  SAVED_SETTINGS = WatchSettings.defaults();
+}
 
 var state = {
   installed: null,
@@ -88,11 +83,11 @@ var state = {
   subscriptionGeneration: 0,
   cancelSubscriptionStartup: null,
   cancelPollStartup: null,
-  pollRateSec: SAVED_POLL_RATE,
+  pollRateSec: SAVED_SETTINGS.poll_rate,
   onlyAction: !!SAVED_SETTINGS.only_action,
-  subagentsMode: SAVED_SUBAGENTS,
-  markReadAfterSec: SAVED_MARK_READ_AFTER,
-  cannedReplies: SAVED_CANNED_REPLIES,
+  subagentsMode: SAVED_SETTINGS.subagents,
+  markReadAfterSec: SAVED_SETTINGS.mark_read_after,
+  cannedReplies: SAVED_SETTINGS.canned_replies.slice(),
   autoReadChecked: false,
   pollTimer: null,
   polling: false,
@@ -164,10 +159,6 @@ function hasPropText(property) {
                          (property.shortText && typeof property.shortText.text === 'string')));
 }
 
-function normalizeSubagents(value) {
-  return value === 'show' || value === 'number' || value === 'hide' ? value : 'show';
-}
-
 function propNumber(property) {
   if (!property) return 0;
   var value;
@@ -182,24 +173,6 @@ function cleanName(value) {
   text = text.replace(/\s+/g, ' ');
   if (text.length > 54) text = text.slice(0, 54);
   return text || 'Untitled';
-}
-
-function normalizeCannedReplies(value) {
-  var items = Array.isArray(value) ? value :
-              typeof value === 'string' ? value.split(/\r?\n/) : [];
-  var out = [];
-  var seen = {};
-  items.forEach(function (item) {
-    if (out.length >= MAX_CANNED_REPLIES) return;
-    var text = item === undefined || item === null ? '' : String(item);
-    text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!text) return;
-    if (text.length > CANNED_REPLY_MAX_LEN) text = text.slice(0, CANNED_REPLY_MAX_LEN);
-    if (seen[text]) return;
-    seen[text] = true;
-    out.push(text);
-  });
-  return out;
 }
 
 function escapeHtml(value) {
@@ -2392,54 +2365,53 @@ function settingsObject() {
   };
 }
 
-function applySettings(options) {
-  if (!options || typeof options !== 'object' ||
-      (options.poll_rate === undefined && options.only_action === undefined &&
-       options.mark_read_after === undefined && options.canned_replies === undefined &&
-       options.subagents === undefined)) return null;
+function hasWatchSettings(options) {
+  return !!(options && typeof options === 'object' && !Array.isArray(options) &&
+    (options.poll_rate !== undefined || options.only_action !== undefined ||
+     options.mark_read_after !== undefined || options.canned_replies !== undefined ||
+     options.subagents !== undefined));
+}
+
+function applySettingsRecord(saved) {
   var rateChanged = false;
   var filterChanged = false;
   var markChanged = false;
-  var previous = settingsObject();
-  if (options.poll_rate !== undefined) {
-    var rate = Number(options.poll_rate);
-    if ([0, 10, 30, 60].indexOf(rate) === -1) rate = 0;
-    rateChanged = rate !== state.pollRateSec;
-    state.pollRateSec = rate;
-  }
-  if (options.only_action !== undefined) {
-    var only = !!options.only_action;
-    filterChanged = only !== state.onlyAction;
-    state.onlyAction = only;
-  }
-  if (options.subagents !== undefined) {
-    var subagents = normalizeSubagents(options.subagents);
-    filterChanged = filterChanged || subagents !== state.subagentsMode;
-    state.subagentsMode = subagents;
-  }
-  if (options.mark_read_after !== undefined) {
-    var markReadAfter = Number(options.mark_read_after);
-    if (MARK_READ_AFTER_VALUES.indexOf(markReadAfter) === -1) markReadAfter = 0;
-    markChanged = markReadAfter !== state.markReadAfterSec;
-    state.markReadAfterSec = markReadAfter;
-    if (markChanged) state.autoReadChecked = false;
-  }
-  if (options.canned_replies !== undefined) {
-    state.cannedReplies = normalizeCannedReplies(options.canned_replies);
-  }
-  var saved = settingsObject();
-  if (!writeObject(KEY_SETTINGS, saved)) {
-    state.pollRateSec = previous.poll_rate;
-    state.onlyAction = !!previous.only_action;
-    state.subagentsMode = previous.subagents;
-    state.markReadAfterSec = previous.mark_read_after;
-    state.cannedReplies = previous.canned_replies;
-    return false;
-  }
+  rateChanged = saved.poll_rate !== state.pollRateSec;
+  filterChanged = saved.only_action !== (state.onlyAction ? 1 : 0) ||
+    saved.subagents !== state.subagentsMode;
+  markChanged = saved.mark_read_after !== state.markReadAfterSec;
+  state.pollRateSec = saved.poll_rate;
+  state.onlyAction = !!saved.only_action;
+  state.subagentsMode = saved.subagents;
+  state.markReadAfterSec = saved.mark_read_after;
+  state.cannedReplies = saved.canned_replies.slice();
+  if (markChanged) state.autoReadChecked = false;
   if (rateChanged) applyPollingMode();
   if (filterChanged) rebuild(true);
   if (markChanged) maybeAutoMarkRead();
   return saved;
+}
+
+function applySettings(options) {
+  if (!hasWatchSettings(options)) return null;
+  var saved;
+  try {
+    saved = WatchSettings.save(localStorage, options);
+  } catch (error) {
+    log('watch settings save failed');
+    return false;
+  }
+  return applySettingsRecord(saved);
+}
+
+function reloadWatchSettings() {
+  var saved;
+  try {
+    saved = WatchSettings.read(localStorage);
+  } catch (error) {
+    return false;
+  }
+  return applySettingsRecord(saved);
 }
 
 function subscribeSource(category, item, key, onData, generation, settled) {
@@ -2734,6 +2706,15 @@ Pebble.addEventListener('configmessage', function (event) {
       return;
     }
     respond(saved);
+    return;
+  }
+  if (data.type === 'ocstatus_reload_settings') {
+    var reloaded = reloadWatchSettings();
+    if (reloaded === false) {
+      respond({ error: 'watch settings could not be reloaded' });
+      return;
+    }
+    respond(reloaded);
     return;
   }
   respond({ error: 'unsupported settings message' });

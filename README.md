@@ -66,10 +66,12 @@ reply notifications are opt-in; notifications default off.
   **Continue**, **Yes**, **No**, and **Run tests**. Short-press Select on a reply to choose one;
   long-press to dictate.
 
-Settings are stored by the phone-side app. Watch preferences load from PKJS before controls become
-editable, then save back to PKJS; settings never fall back to defaults after a failed load. The
-settings page is embedded in the phone-side app and opened from the Pebble app; it does not use a
-network host.
+Watch preferences use the phone's `ocstatus.settings.v1` local storage record. The settings page
+loads and saves through the bundled plugin, so preferences work without an OpenCode connection or
+a running watchapp. Controls stay disabled after a failed load until Retry succeeds; a failed or
+corrupt storage read never replaces saved data with defaults. A successful save refreshes a running
+PKJS instance from the stored record. The settings page is embedded in the phone-side app and does
+not use a network host.
 
 ## Bundled plugin and upgrade
 
