@@ -81,6 +81,12 @@ var state = {
   subscriptions: [],
   subscribed: false,
   subscriptionGeneration: 0,
+  activeSubscriptionGeneration: -1,
+  activeSubscriptionValidUntil: null,
+  startupActiveGeneration: -1,
+  startupActiveValidUntil: null,
+  startupActiveSettler: null,
+  launchActiveStarted: false,
   cancelSubscriptionStartup: null,
   cancelPollStartup: null,
   pollRateSec: SAVED_SETTINGS.poll_rate,
@@ -505,6 +511,11 @@ function readSourceOnce(category, item, options) {
   });
   sourceReadInFlight[key] = tracked;
   return tracked;
+}
+
+function sourceValidUntilMs(envelope) {
+  var value = envelope && envelope.validUntilMs;
+  return typeof value === 'number' && isFinite(value) ? value : null;
 }
 
 // ---------------------------------------------------------------- outgoing messages
@@ -2243,6 +2254,56 @@ function stopPolling() {
   state.polling = false;
 }
 
+// The launch read is optional. Older watchapp PKJS builds do not expose Pebble.readSource, so
+// their first active_session subscription is the immediate launch request instead.
+function startLaunchActiveRead() {
+  if (state.launchActiveStarted || typeof Pebble.readSource !== 'function') return;
+  state.launchActiveStarted = true;
+  var generation = state.subscriptionGeneration;
+  function current() {
+    return generation === state.subscriptionGeneration && state.pollRateSec <= 0 &&
+      state.subscribed && !!state.installed;
+  }
+  readSourceOnce('opencode', 'active_session', { maxAgeMs: 0 }).then(function (envelope) {
+    if (!current()) return;
+    if (!envelope || !Array.isArray(envelope.instances)) return;
+    var validUntil = sourceValidUntilMs(envelope);
+    if (state.activeSubscriptionGeneration === generation) {
+      var subscriptionValidUntil = state.activeSubscriptionValidUntil;
+      // A live subscription snapshot already delivered is at least as useful unless the
+      // one-shot can prove it is newer. Missing validity on either side keeps the subscription.
+      if (validUntil === null || subscriptionValidUntil === null ||
+          validUntil <= subscriptionValidUntil) return;
+    }
+    state.startupActiveGeneration = generation;
+    state.startupActiveValidUntil = validUntil;
+    onActive(envelope);
+    if (state.startupActiveSettler && state.startupActiveGeneration === generation) {
+      state.startupActiveSettler();
+    }
+  }).catch(function () {
+    // A launch read failure changes no source status and never resubscribes. The normal
+    // active subscription still owns success, error, and fallback handling.
+    return;
+  });
+}
+
+function acceptActiveSubscription(envelope, generation) {
+  var validUntil = sourceValidUntilMs(envelope);
+  // A subscription snapshot produced before an already applied launch read is stale. Only a
+  // comparable finite timestamp can prove that; otherwise preserve normal subscription behavior.
+  if (state.startupActiveGeneration === generation &&
+      state.startupActiveValidUntil !== null && validUntil !== null &&
+      validUntil < state.startupActiveValidUntil) return false;
+  state.activeSubscriptionGeneration = generation;
+  state.activeSubscriptionValidUntil = validUntil;
+  if (state.startupActiveGeneration === generation) {
+    state.startupActiveGeneration = -1;
+    state.startupActiveValidUntil = null;
+  }
+  return true;
+}
+
 function pollRead(category, item, key, handler, generation) {
   return readSourceOnce(category, item, { maxAgeMs: 0 }).then(function (envelope) {
     if (state.pollGeneration !== generation) return;
@@ -2319,13 +2380,17 @@ function pollSources(firstStage) {
   if (state.pollRateSec <= 0 || !state.installed || state.polling) return;
   var generation = state.pollGeneration;
   state.polling = true;
-  var coreReads = [
+  var coreReads = firstStage ? [
+    pollRead('opencode', 'active_session', 'active', onActive, generation),
+    pollRead('agent', 'configured', 'configured', onConfigured, generation),
+    pollRead('agent', 'chats', 'chats', onChats, generation)
+  ] : [
     pollRead('agent', 'configured', 'configured', onConfigured, generation),
     pollRead('agent', 'chats', 'chats', onChats, generation),
     pollRead('opencode', 'active_session', 'active', onActive, generation)
   ];
   var detailReads = firstStage ?
-    pollStartupGate(generation, [coreReads[1], coreReads[2]]) : pollDetailReads(generation);
+    pollStartupGate(generation, [coreReads[0], coreReads[2]]) : pollDetailReads(generation);
   Promise.all(coreReads.concat([detailReads])).then(function () {
     if (state.pollGeneration !== generation) return;
     state.polling = false;
@@ -2414,9 +2479,9 @@ function reloadWatchSettings() {
   return applySettingsRecord(saved);
 }
 
-function subscribeSource(category, item, key, onData, generation, settled) {
+function subscribeSource(category, item, key, onData, generation, settled, options) {
   try {
-    state.subscriptions.push(Pebble.subscribeToSource({
+    var config = {
       plugin: activePluginUuid,
       category: category,
       item: item,
@@ -2435,7 +2500,11 @@ function subscribeSource(category, item, key, onData, generation, settled) {
         rebuild();
         if (settled) settled();
       }
-    }));
+    };
+    if (options && options.maxStalenessMs !== undefined) {
+      config.maxStalenessMs = options.maxStalenessMs;
+    }
+    state.subscriptions.push(Pebble.subscribeToSource(config));
   } catch (e) {
     if (state.subscriptionGeneration !== generation) return;
     state.errors[key] = errorCode(e);
@@ -2462,6 +2531,7 @@ function startSubscriptions() {
     if (opened || state.subscriptionGeneration !== generation ||
         state.pollRateSec > 0 || !state.subscribed) return;
     opened = true;
+    if (state.startupActiveSettler) state.startupActiveSettler = null;
     clearStartupTimer();
     subscribeSource('opencode', 'chat_status', 'chatStatus', onChatStatus, generation);
     subscribeSource('opencode', 'question', 'question', onQuestions, generation);
@@ -2477,21 +2547,26 @@ function startSubscriptions() {
     coreSettled[key] = true;
     if (coreSettled.chats && coreSettled.active) openDetails();
   }
+  state.startupActiveSettler = function () { settleCore('active'); };
   timer = setTimeout(function () {
     timer = null;
     if (state.cancelSubscriptionStartup === cancel) state.cancelSubscriptionStartup = null;
     openDetails();
   }, STARTUP_DETAIL_FALLBACK_MS);
   state.cancelSubscriptionStartup = cancel;
+  subscribeSource('opencode', 'active_session', 'active', function (envelope) {
+    if (!acceptActiveSubscription(envelope, generation)) return;
+    onActive(envelope);
+  }, generation, function () { settleCore('active'); }, { maxStalenessMs: 0 });
   subscribeSource('agent', 'configured', 'configured', onConfigured, generation);
   subscribeSource('agent', 'chats', 'chats', onChats, generation, function () { settleCore('chats'); });
-  subscribeSource('opencode', 'active_session', 'active', onActive, generation, function () { settleCore('active'); });
 }
 
 function ensurePlugin() {
   if (state.installed) return;
   if (pluginInstalled()) {
     state.installed = true;
+    if (state.pollRateSec <= 0) startLaunchActiveRead();
     applyPollingMode();
   }
 }
@@ -2723,6 +2798,7 @@ Pebble.addEventListener('configmessage', function (event) {
 Pebble.addEventListener('ready', function () {
   state.installed = pluginInstalled();
   if (state.installed) {
+    if (state.pollRateSec <= 0) startLaunchActiveRead();
     applyPollingMode();
   } else {
     rebuild(true);

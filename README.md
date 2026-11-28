@@ -46,8 +46,11 @@ reply notifications are opt-in; notifications default off.
 - **Plugin polling**: **Plugin default** keeps the plugin's own suggested refresh intervals.
   Choosing 10, 30, or 60 seconds makes the app poll the chat list, active sessions, chat status, and
   questions on its own timer and stop its plugin subscriptions. Reply text is still read on demand.
-  An unchanged poll snapshot is not resent to the watch. Launch and manual refresh still force a
-  refresh, and periodic recovery snapshots are still sent.
+  At launch, remembered sessions display immediately and active-session data is requested first.
+  Watchapp SDKs without native source reads use the first prioritized active-session subscription;
+  hosts with native reads also issue one launch read with a zero-staleness hint, alongside the
+  normal subscription. An unchanged poll snapshot is not resent to the watch. Manual refresh still
+  forces a refresh, and periodic recovery snapshots are still sent.
 - **Only active/action**: hides sessions that are neither running nor asking for attention. Unread
   replies, permission requests, and questions remain visible. An empty list shows **No action**.
 - **Subagents**: **Show** (default) displays subagents as separate rows. **Number** hides child rows
