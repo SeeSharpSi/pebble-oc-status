@@ -7,9 +7,10 @@ installed standalone plugin remains usable independently by other apps.
 
 - A braille-style spinner marks a running session.
 - A dot marks a session that needs attention. On colour watches it is green for an unread reply,
-  yellow for a question, and red for a permission request. On black-and-white watches the dot keeps
-  the existing single-colour treatment. A running session shows the spinner even when it also has an
-  unread reply; permission and question dots still take priority.
+  yellow for a question, and red for a permission request; each has a thin black outline. On
+  black-and-white watches the dot keeps the existing single-colour treatment. A running session
+  shows the spinner even when it also has an unread reply; permission and question dots still take
+  priority.
 - Up/down moves through the list. Select opens a session. Long-press Select on a completed session
   clears its green dot; on any other row it refreshes the list.
 - The detail header is the session name, with the same spinner or reason-coloured dot on its right

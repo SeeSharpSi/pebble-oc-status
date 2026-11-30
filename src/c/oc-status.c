@@ -75,6 +75,10 @@ static bool oc_open_reply_retries_exhausted(int attempts) {
 #define FLAG_PERMISSION 0x20
 #define FLAG_SUBAGENTS_RUNNING 0x40
 
+static bool reason_dot_has_outline(uint8_t flags) {
+  return !!(flags & (FLAG_PERMISSION | FLAG_QUESTION | FLAG_UNVIEWED));
+}
+
 #define DETAIL_REPLY 1
 #define DETAIL_QUESTION 2
 #define DETAIL_MESSAGE 3
@@ -450,7 +454,7 @@ static void draw_reason_dot(GContext *ctx, GPoint center, uint8_t flags, bool hi
   graphics_context_set_fill_color(ctx, reason_dot_color(flags, highlighted));
   graphics_fill_circle(ctx, center, 3);
 #ifdef PBL_COLOR
-  if ((flags & FLAG_QUESTION) && !(flags & FLAG_PERMISSION)) {
+  if (reason_dot_has_outline(flags)) {
     graphics_context_set_stroke_color(ctx, GColorBlack);
     graphics_draw_circle(ctx, center, 4);
   }

@@ -101,6 +101,18 @@ static void test_marquee_cache_and_visibility(void) {
   assert(oc_marquee_next_offset(10, 20, 96) == 0);
 }
 
+static void test_reason_dot_outline(void) {
+  assert(reason_dot_has_outline(FLAG_UNVIEWED));
+  assert(reason_dot_has_outline(FLAG_PERMISSION));
+  assert(reason_dot_has_outline(FLAG_QUESTION));
+  assert(reason_dot_has_outline(FLAG_PERMISSION | FLAG_QUESTION));
+  assert(reason_dot_has_outline(FLAG_RUNNING | FLAG_UNVIEWED));
+  assert(!reason_dot_has_outline(0));
+  assert(!reason_dot_has_outline(FLAG_RUNNING));
+  assert(!reason_dot_has_outline(FLAG_ATTENTION));
+  assert(!reason_dot_has_outline(FLAG_SUBAGENTS_RUNNING));
+}
+
 static void test_capability_values(void) {
 #ifdef PBL_PLATFORM_APLITE
   assert(oc_reply_capacity() == 1855);
@@ -157,6 +169,7 @@ int main(void) {
   test_spinner_transitions();
   test_visible_ranges_and_flags();
   test_marquee_cache_and_visibility();
+  test_reason_dot_outline();
   test_capability_values();
   test_open_reply_startup_hello_and_retry_exhaustion();
   test_subagent_count_and_layout();
