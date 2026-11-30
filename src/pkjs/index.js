@@ -59,7 +59,9 @@ var state = {
   installed: null,
   configured: null,
   chats: [],
+  chatsById: Object.create(null),
   active: [],
+  activeById: Object.create(null),
   questions: {},
   reply: null,
   replies: {},
@@ -74,9 +76,10 @@ var state = {
   permissionPending: false,
   errors: {},
   known: readObject(KEY_KNOWN, {}),
+  knownDirty: false,
   unviewed: readObject(KEY_UNVIEWED, {}),
   viewedReply: readObject(KEY_VIEWED_REPLY, {}),
-  previousActive: {},
+  previousActive: Object.create(null),
   suppressUnviewedUntil: {},
   subscriptions: [],
   subscribed: false,
@@ -104,6 +107,8 @@ var state = {
   lastListForceAt: null,
   replyCap: REPLY_CAP_DEFAULT,
   inboxSize: INBOX_SIZE_DEFAULT,
+  listV2: false,
+  listSnapshot: 0,
   replyAlertsLastReadAt: 0,
   detailSession: '',
   detailKind: '',
@@ -285,6 +290,9 @@ function applyCapabilities(payload) {
       state.inboxSize = inboxSize;
       changed = true;
     }
+  }
+  if (Number(payload.list_v2) === 1 && !state.listV2) {
+    state.listV2 = true;
   }
   // A new capability announcement can make a reply that was rejected or packed differently
   // deliverable again. Forget the last delivery marker so the next update can be attempted.
@@ -521,7 +529,7 @@ function sourceValidUntilMs(envelope) {
 // ---------------------------------------------------------------- outgoing messages
 
 function isListMessage(dict) {
-  return !!(dict.list_begin || dict.list_end ||
+  return !!(dict.list_snapshot !== undefined || dict.list_begin || dict.list_end ||
             (dict.index !== undefined && dict.session_id !== undefined));
 }
 
@@ -541,6 +549,14 @@ function noteSendFailure(message) {
   // A dropped reply frame must not leave the content dedupe marker suppressing the same
   // reply forever. Forget the marker so a later source update or reopen can retransmit.
   if (isReplyFrame(message)) state.lastReplyKey = '';
+  if (message && message.list_snapshot !== undefined) {
+    if (message.list_snapshot === state.listSnapshot) state.listSignature = '';
+    sendQueue = sendQueue.filter(function (queued) {
+      return queued.list_snapshot !== message.list_snapshot;
+    });
+  } else if (isListMessage(message)) {
+    state.listSignature = '';
+  }
 }
 
 function dropQueuedDetail() {
@@ -558,7 +574,9 @@ function enqueueList(messages) {
   // A newer snapshot makes an older one obsolete. Drop queued list traffic so a burst of
   // session updates cannot leave the watch a minute behind.
   sendQueue = sendQueue.filter(function (message) { return !isListMessage(message); });
-  messages.forEach(enqueue);
+  messages.forEach(function (message) { sendQueue.push(message); });
+  if (sendQueue.length > 120) sendQueue.splice(0, sendQueue.length - 120);
+  pump();
 }
 
 function pump() {
@@ -586,17 +604,21 @@ function pump() {
 // ---------------------------------------------------------------- session names and memory
 
 function activeFor(id) {
-  for (var i = 0; i < state.active.length; i++) {
-    if (state.active[i].id === id) return state.active[i];
-  }
-  return null;
+  return state.activeById[id] || null;
 }
 
 function chatFor(id) {
-  for (var i = 0; i < state.chats.length; i++) {
-    if (state.chats[i].id === id) return state.chats[i];
-  }
-  return null;
+  return state.chatsById[id] || null;
+}
+
+function indexById(rows, key) {
+  var indexed = Object.create(null);
+  rows.forEach(function (row) {
+    if (row && row[key] && !Object.prototype.hasOwnProperty.call(indexed, row[key])) {
+      indexed[row[key]] = row;
+    }
+  });
+  return indexed;
 }
 
 function nameFor(id) {
@@ -630,7 +652,12 @@ function rememberSession(id, name, updated, classification) {
   }
   state.known[id] = entry;
   pruneKnown();
-  writeObject(KEY_KNOWN, state.known);
+  state.knownDirty = true;
+}
+
+function persistKnown() {
+  if (!state.knownDirty) return;
+  if (writeObject(KEY_KNOWN, state.known)) state.knownDirty = false;
 }
 
 function classificationFor(id) {
@@ -663,7 +690,7 @@ function updateKnownClassification(id, classification) {
     known[key] = classification[key];
     changed = true;
   });
-  if (changed) writeObject(KEY_KNOWN, state.known);
+  if (changed) state.knownDirty = true;
 }
 
 function pruneKnown() {
@@ -794,7 +821,7 @@ function visibleActiveCount(sessions) {
   return count;
 }
 
-function statusText() {
+function statusText(sessions, grouped) {
   if (state.installed === false) return 'No OC plugin';
   if (state.errors.active === 'AUTH_REQUIRED' || state.errors.chats === 'AUTH_REQUIRED') {
     return 'Configure';
@@ -804,8 +831,6 @@ function statusText() {
   }
   if (state.errors.active || state.errors.chats) return 'Unavailable';
   if (state.configured === false) return 'Configure';
-  var grouped = state.subagentsMode === 'number' ? activeSubagentGroups() : null;
-  var sessions = mergedSessions();
   var attention = countAttention(sessions);
   if (attention > 0) return attention + (attention === 1 ? ' needs you' : ' need you');
   if (grouped && grouped.unmapped > 0) return 'Update plugin for subagent counts';
@@ -818,12 +843,12 @@ function statusText() {
 
 // ---------------------------------------------------------------- session list
 
-function mergedSessions() {
+function mergedSessions(groupCounts) {
   var now = Math.floor(Date.now() / 1000);
-  var seen = {};
-  var chatIds = {};
+  var seen = Object.create(null);
+  var chatIds = Object.create(null);
   var list = [];
-  var groupCounts = state.subagentsMode === 'number' ? activeSubagentGroups().counts : {};
+  groupCounts = groupCounts || Object.create(null);
 
   state.chats.forEach(function (chat) { chatIds[chat.id] = true; });
 
@@ -946,33 +971,99 @@ function mergedSessions() {
   return list.slice(0, MAX_SESSIONS);
 }
 
-function listSignature(sessions) {
+function listSignature(sessions, footer) {
   var signature = [];
   sessions.forEach(function (session) {
     signature.push([session.id, session.name, session.flags, session.subagentCount || 0].join('\u0001'));
   });
-  return signature.join('\u0002') + '\u0003' + statusText();
+  return signature.join('\u0002') + '\u0003' + footer;
 }
 
 function sendList(force) {
-  var sessions = mergedSessions();
-  var signature = listSignature(sessions);
+  var grouped = state.subagentsMode === 'number' ?
+    activeSubagentGroups() : { counts: Object.create(null), unmapped: 0 };
+  var sessions = mergedSessions(grouped.counts);
+  var footer = statusText(sessions, grouped);
+  var signature = listSignature(sessions, footer);
   if (!force && signature === state.listSignature) return;
   state.listSignature = signature;
   if (force) state.lastListForceAt = Date.now();
 
-  var messages = [{ list_begin: 1, count: sessions.length }];
-  sessions.forEach(function (session, index) {
-    var message = {
-      index: index,
-      session_id: session.id,
-      session_name: session.name,
-      session_flags: session.flags
-    };
-    if (session.subagentCount > 0) message.subagent_count = session.subagentCount;
-    messages.push(message);
+  function enqueueLegacyList() {
+    var legacy = [{ list_begin: 1, count: sessions.length }];
+    sessions.forEach(function (session, index) {
+      var row = { index: index, session_id: session.id, session_name: session.name,
+        session_flags: session.flags };
+      if (session.subagentCount > 0) row.subagent_count = session.subagentCount;
+      legacy.push(row);
+    });
+    legacy.push({ list_end: 1, status_text: footer });
+    enqueueList(legacy);
+  }
+  if (!state.listV2) {
+    enqueueLegacyList();
+    return;
+  }
+
+  state.listSnapshot = (state.listSnapshot + 1) >>> 0;
+  if (state.listSnapshot > 0x7fffffff || !state.listSnapshot) state.listSnapshot = 1;
+  function validPackedText(value) {
+    if (typeof value !== 'string') return false;
+    if (value.indexOf('\u0000') !== -1) return false;
+    for (var i = 0; i < value.length; i++) {
+      var code = value.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 >= value.length) return false;
+        var next = value.charCodeAt(++i);
+        if (next < 0xdc00 || next > 0xdfff) return false;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (sessions.some(function (session) {
+    return !validPackedText(session.id) || !validPackedText(session.name);
+  })) {
+    enqueueLegacyList();
+    return;
+  }
+  var encodedRows = sessions.map(function (session) {
+    var id = session.id;
+    var name = session.name;
+    return utf8ByteLength(id) + ',' + utf8ByteLength(name) + ',' +
+      session.flags + ',' + (session.subagentCount || 0) + ':' + id + name;
   });
-  messages.push({ list_end: 1, status_text: statusText() });
+  var frames = [];
+  var current = '';
+  var maxFrames = sessions.length || 1;
+  encodedRows.forEach(function (encoded) {
+    var next = current + encoded;
+    var probe = {
+      list_snapshot: state.listSnapshot, list_sequence: frames.length,
+      list_frames: maxFrames, list_count: sessions.length, list_rows: next,
+      status_text: footer
+    };
+    if (current && !frameFitsInbox(probe)) {
+      frames.push(current);
+      current = encoded;
+    } else {
+      current = next;
+    }
+  });
+  if (current || !frames.length) frames.push(current);
+  var messages = frames.map(function (rows, sequence) {
+    var frame = {
+      list_snapshot: state.listSnapshot, list_sequence: sequence,
+      list_frames: frames.length, list_count: sessions.length, list_rows: rows
+    };
+    if (sequence === frames.length - 1) frame.status_text = footer;
+    return frame;
+  });
+  if (messages.some(function (message) { return !frameFitsInbox(message); })) {
+    enqueueLegacyList();
+    return;
+  }
   enqueueList(messages);
 }
 
@@ -992,7 +1083,7 @@ function onConfigured(envelope) {
 function onChats(envelope) {
   state.errors.chats = null;
   var chats = [];
-  var seen = {};
+  var seen = Object.create(null);
   (envelope && envelope.instances ? envelope.instances : []).forEach(function (instance) {
     if (!instance || !instance.instanceId || instance.instanceId === 'new' || seen[instance.instanceId]) return;
     seen[instance.instanceId] = true;
@@ -1006,13 +1097,15 @@ function onChats(envelope) {
     });
   });
   state.chats = chats;
+  state.chatsById = indexById(chats, 'id');
+  persistKnown();
   rebuild();
 }
 
 function onActive(envelope) {
   state.errors.active = null;
   var previous = state.previousActive;
-  var next = {};
+  var next = Object.create(null);
   var active = [];
 
   (envelope && envelope.instances ? envelope.instances : []).forEach(function (instance) {
@@ -1076,6 +1169,8 @@ function onActive(envelope) {
 
   state.previousActive = next;
   state.active = active;
+  state.activeById = indexById(active, 'id');
+  persistKnown();
   rebuild();
 }
 
@@ -1112,7 +1207,7 @@ function recomputeChatStatus(entry) {
 
 function onChatStatus(envelope) {
   state.errors.chatStatus = null;
-  var map = {};
+  var map = Object.create(null);
   (envelope && envelope.instances ? envelope.instances : []).forEach(function (instance) {
     if (!instance) return;
     var entry = chatStatusEntry(instance.properties || {});
@@ -1141,6 +1236,7 @@ function onChatStatus(envelope) {
     rememberSession(entry.sessionId, entry.name, entry.updated, classification);
   });
   state.chatStatus = map;
+  persistKnown();
   maybeAutoMarkRead();
   rebuild();
 }
@@ -1209,7 +1305,7 @@ function permissionEntry(properties) {
 
 function onPermissions(envelope) {
   state.errors.permission = null;
-  var map = {};
+  var map = Object.create(null);
   (envelope && envelope.instances ? envelope.instances : []).forEach(function (instance) {
     if (!instance) return;
     var entry = permissionEntry(instance.properties || {});
@@ -1219,6 +1315,7 @@ function onPermissions(envelope) {
     rememberSession(entry.sessionId, entry.name, 0);
   });
   state.permissions = map;
+  persistKnown();
 }
 
 function refreshPermissionsForDetail(sessionId, callback) {
@@ -1352,7 +1449,7 @@ function maybeUpdateOpenReply(entry) {
 
 function onReplies(envelope, readRevision) {
   state.errors.replies = null;
-  var map = {};
+  var map = Object.create(null);
   // Keep cached entries when a refresh omits a session. The source can be empty while the plugin
   // is reconnecting; wiping the map made every open show the "not in recent replies" message.
   Object.keys(state.replies).forEach(function (id) {
@@ -1387,6 +1484,7 @@ function onReplies(envelope, readRevision) {
     map[state.reply.sessionId] = state.reply;
   }
   state.replies = map;
+  persistKnown();
   var selected = map[state.detailSession];
   if (selected) maybeUpdateOpenReply(selected);
   rebuild();
@@ -1425,6 +1523,7 @@ function applyReply(envelope, fromDetail, readRevision, expectedSessionId) {
   state.replies[sessionId] = entry;
   recordReplyCanonical(sessionId, previous, entry);
   rememberSession(sessionId, entry.title, entry.updated);
+  persistKnown();
   markReplyEntryAttention(entry);
   if (!fromDetail) maybeUpdateOpenReply(entry);
 }

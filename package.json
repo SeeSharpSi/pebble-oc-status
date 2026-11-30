@@ -1,7 +1,7 @@
 {
   "name": "oc-status",
   "author": "OpenCode for Pebble contributors",
-  "version": "1.8.6",
+  "version": "1.8.7",
   "keywords": [
     "pebble-app"
   ],
@@ -112,7 +112,13 @@
       "reply_cap",
       "inbox_size",
       "subagent_count",
-      "open_reply"
+      "open_reply",
+      "list_v2",
+      "list_snapshot",
+      "list_sequence",
+      "list_frames",
+      "list_count",
+      "list_rows"
     ],
     "resources": {
       "media": [

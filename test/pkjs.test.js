@@ -238,6 +238,30 @@ function setSubagentMode(h, mode) {
   });
 }
 
+function unpackPackedFrames(frames) {
+  const rows = [];
+  const sorted = frames.slice().sort((a, b) => a.list_sequence - b.list_sequence);
+  sorted.forEach((frame, frameIndex) => {
+    assert.equal(frame.list_sequence, frameIndex);
+    assert.equal(frame.list_frames, sorted.length);
+    const bytes = Buffer.from(frame.list_rows, 'utf8');
+    let offset = 0;
+    while (offset < bytes.length) {
+      const colon = bytes.indexOf(58, offset);
+      assert.notEqual(colon, -1);
+      const header = bytes.toString('ascii', offset, colon).split(',').map(Number);
+      assert.equal(header.length, 4);
+      offset = colon + 1;
+      const id = bytes.toString('utf8', offset, offset + header[0]);
+      offset += header[0];
+      const name = bytes.toString('utf8', offset, offset + header[1]);
+      offset += header[1];
+      rows.push({ id, name, flags: header[2], subagent_count: header[3] });
+    }
+  });
+  return rows;
+}
+
 function chat(id, name) {
   return {
     instanceId: id,
@@ -2293,4 +2317,135 @@ test('manual polling does not read recent replies by default or for the legacy U
   legacy.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 10 })) });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(legacy.reads.some((request) => request.item === 'replies'), false);
+});
+
+test('negotiated packed lists fit both Pebble inbox sizes and preserve rows exactly', () => {
+  [512, 1024].forEach((inboxSize) => {
+    const h = harness({ plugins: [bundledPlugin()] });
+    const names = Array.from({ length: 20 }, (_, i) =>
+      i === 0 ? 'punctuation, : "quotes" / café 🐚' : `Session ${i} — build ${i}: ready`);
+    const chats = names.map((name, i) => chat(`ses_${String(i).padStart(3, '0')}`, name));
+    h.fire('agent', 'chats', { instances: chats });
+    h.fire('opencode', 'active_session', {
+      instances: chats.map((entry, i) => session(entry.instanceId, names[i]))
+    });
+    h.takeSent();
+    h.watch({ list_v2: 1, inbox_size: inboxSize });
+    assert.deepEqual(h.takeSent(), [], 'capability-only hello does not resend cached list');
+    h.watch({ req: 1, list_v2: 1, inbox_size: inboxSize });
+    const frames = h.takeSent().filter((message) => message.list_snapshot !== undefined);
+    assert.ok(frames.length < 22, `inbox ${inboxSize}: ${frames.length} frames`);
+    assert.equal(frames.length, inboxSize === 512 ? 3 : 1);
+    assert.ok(frames.length > 0);
+    frames.forEach((frame) => {
+      const bytes = 1 + Object.entries(frame).reduce((sum, [key, value]) =>
+        sum + 7 + (typeof value === 'string' ? Buffer.byteLength(value, 'utf8') + 1 : 4), 0);
+      assert.ok(bytes <= inboxSize, `frame size ${bytes} exceeds ${inboxSize}`);
+      assert.equal(frame.list_count, 20);
+    });
+    assert.equal(new Set(frames.map((frame) => frame.list_snapshot)).size, 1);
+    assert.equal(frames.at(-1).status_text, '20 active');
+    assert.deepEqual(unpackPackedFrames(frames), names.map((name, i) => ({
+      id: `ses_${String(i).padStart(3, '0')}`,
+      name,
+      flags: 1,
+      subagent_count: 0
+    })));
+  });
+});
+
+test('packed-list negotiation preserves legacy fallback and invalid UTF-16 names', () => {
+  const h = harness({ plugins: [bundledPlugin()] });
+  const invalidBoundaryName = `${'a'.repeat(53)}😀tail`;
+  h.fire('agent', 'chats', { instances: [chat('ses_boundary', invalidBoundaryName)] });
+  h.takeSent();
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  const messages = h.takeSent();
+  assert.equal(messages.some((message) => message.list_snapshot !== undefined), false);
+  const legacyRow = messages.find((message) => message.session_id === 'ses_boundary');
+  assert.ok(legacyRow);
+  assert.equal(legacyRow.session_name.length, 54);
+  assert.ok(legacyRow.session_name.charCodeAt(53) >= 0xd800 &&
+            legacyRow.session_name.charCodeAt(53) <= 0xdbff);
+
+  const oldWatch = harness({ plugins: [bundledPlugin()] });
+  oldWatch.fire('agent', 'chats', { instances: [chat('ses_legacy', 'Legacy, unchanged')] });
+  assert.ok(oldWatch.takeSent().some((message) => message.list_begin));
+  oldWatch.watch({ req: 1 });
+  assert.ok(oldWatch.takeSent().some((message) => message.list_begin));
+});
+
+test('oversize packed row falls back once without clearing unchanged-list signature', () => {
+  const h = harness({ plugins: [bundledPlugin()], now: 1700000000000 });
+  const id = 's'.repeat(428);
+  const rows = [chat(id, 'Large')];
+  h.fire('agent', 'chats', { instances: rows });
+  h.takeSent();
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  const fallback = h.takeSent();
+  assert.equal(fallback.some((message) => message.list_snapshot !== undefined), false);
+  assert.ok(fallback.some((message) => message.list_begin));
+  assert.ok(fallback.some((message) => message.session_id === id));
+
+  h.fire('agent', 'chats', { instances: rows });
+  assert.deepEqual(h.takeSent(), [], 'unchanged fallback snapshot is deduplicated');
+});
+
+test('known-session persistence batches 20 changed rows and skips unchanged repeat', () => {
+  const h = harness({ now: 1700000000000 });
+  const rows = Array.from({ length: 20 }, (_, index) =>
+    chat(`ses_batch_${index}`, `Batch session ${index}`));
+  const before = h.writeCount;
+  h.fire('agent', 'chats', { instances: rows });
+  assert.equal(h.writeCount - before, 1, 'all changed sessions persist in one write');
+  h.takeSent();
+
+  const afterFirst = h.writeCount;
+  h.fire('agent', 'chats', { instances: rows });
+  assert.equal(h.writeCount, afterFirst, 'same timestamp and rows cause no storage write');
+  assert.deepEqual(h.takeSent(), [], 'unchanged rows also keep list dedupe');
+});
+
+test('packed empty snapshots include one complete frame', () => {
+  const h = harness({ plugins: [bundledPlugin()] });
+  h.fire('agent', 'chats', { instances: [] });
+  h.fire('opencode', 'active_session', { instances: [] });
+  h.takeSent();
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  const frames = h.takeSent().filter((message) => message.list_snapshot !== undefined);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].list_sequence, 0);
+  assert.equal(frames[0].list_frames, 1);
+  assert.equal(frames[0].list_count, 0);
+  assert.equal(frames[0].list_rows, '');
+});
+
+test('dropped and superseded packed snapshots never retry or mix queued rows', () => {
+  const h = harness({ plugins: [bundledPlugin()], deferAcks: true });
+  h.fire('agent', 'chats', { instances: [chat('ses_old', 'Old')] });
+  h.ackAll();
+  h.takeSent();
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  const oldFirst = h.takeSent()[0];
+  assert.ok(oldFirst);
+  const oldSnapshot = oldFirst.list_snapshot;
+  // Replace snapshot while its first packet is awaiting ACK. Remaining old frames are discarded.
+  const latest = Array.from({ length: 20 }, (_, i) => chat(`ses_new_${i}`, `New ${i}`));
+  h.fire('agent', 'chats', { instances: latest });
+  h.ackNext({ error: 'superseded packet rejected' });
+  h.runTimers();
+  const newSent = h.takeSent();
+  const newFirst = newSent.find((message) => message.list_snapshot !== oldSnapshot);
+  assert.ok(newFirst);
+  assert.equal(newFirst.list_sequence, 0);
+  const newSnapshot = newFirst.list_snapshot;
+  while (h.pendingAcks.length) h.ackNext();
+  const rest = h.takeSent();
+  assert.ok(newSent.concat(rest).filter((message) => message.list_snapshot === newSnapshot)
+    .every((message, index) => message.list_sequence === index));
+
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  assert.equal(h.pendingAcks.length, 1);
+  h.ackNext({ error: 'dropped' });
+  assert.equal(h.pendingAcks.length, 0, 'failed frame clears remaining queued snapshot');
 });

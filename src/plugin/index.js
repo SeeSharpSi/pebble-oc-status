@@ -143,6 +143,9 @@ globalThis.__ocStatusBundled = true;
     var cacheWriteChain = Promise.resolve();
     var replyAlertChain = Promise.resolve();
     var sourceActiveMapInFlight = Object.create(null);
+    var sourceReadInFlight = Object.create(null);
+    var cacheEntrySequence = 0;
+    var cacheWriteRegistry = { generation: null, orders: Object.create(null) };
     var legacyCacheMetaInFlight = Object.create(null);
     var snapshotCacheContexts = new WeakMap();
     if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function' ||
@@ -187,11 +190,23 @@ globalThis.__ocStatusBundled = true;
       return String(now()) + '-' + String(random ? random() : Math.random().toString(36).slice(2)) + '-' + requestCounter;
     }
 
+    function connectionIdentity(state, path) {
+      return JSON.stringify([
+        state.cache_generation || '', state.url || '', state.username || '',
+        state.password || '', state.version || '', path === undefined ? null : path
+      ]);
+    }
+
     function clearSnapshotCacheContext(state) {
       if (state && typeof state === 'object') snapshotCacheContexts.delete(state);
     }
 
+    function clearCacheWriteRegistry(state) {
+      cacheWriteRegistry = { generation: null, orders: Object.create(null) };
+    }
+
     async function invalidateSnapshotCache(state) {
+      clearCacheWriteRegistry(state);
       state.cache_generation = newCacheGeneration();
       clearSnapshotCacheContext(state);
       try { await storage.removeItem(SNAPSHOT_CACHE_KEY); } catch (_) {}
@@ -199,6 +214,7 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function invalidateAfterMutation(state) {
+      clearCacheWriteRegistry(state);
       clearSnapshotCacheContext(state);
       try {
         var fresh = await load();
@@ -213,6 +229,7 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function invalidateBeforeMutation(state) {
+      clearCacheWriteRegistry(state);
       clearSnapshotCacheContext(state);
       var fresh = await load();
       if (fresh.url !== state.url || fresh.username !== state.username || fresh.password !== state.password || fresh.version !== state.version) {
@@ -260,7 +277,7 @@ globalThis.__ocStatusBundled = true;
     async function sourceCacheState(state) {
       if (state.cache_generation || !state.url || !state.username || !state.password || !/^2\./.test(state.version) ||
           state.url.length > 1500 || state.username.length > 200 || state.version.length > 64) return state;
-      var identity = state.url + '\n' + state.username + '\n' + state.version;
+      var identity = connectionIdentity(state);
       if (legacyCacheMetaInFlight[identity]) return Object.assign({}, await legacyCacheMetaInFlight[identity]);
       var pending = (async function () {
         try {
@@ -378,7 +395,7 @@ globalThis.__ocStatusBundled = true;
       } catch (_) { return false; }
     }
 
-    function writeSnapshotCache(state, name, value, ttl) {
+    function writeSnapshotCacheEntries(state, entries) {
       if (!state.cache_generation) return Promise.resolve();
       var task = cacheWriteChain.then(async function () {
         try {
@@ -386,6 +403,9 @@ globalThis.__ocStatusBundled = true;
             clearSnapshotCacheContext(state);
             return;
           }
+          var nextOrders = cacheWriteRegistry.generation === state.cache_generation
+            ? Object.assign(Object.create(null), cacheWriteRegistry.orders)
+            : Object.create(null);
           var cached = await readCacheEnvelope(state);
           if (cached === undefined) return;
           var cache = {
@@ -396,16 +416,35 @@ globalThis.__ocStatusBundled = true;
           Object.keys(cache.entries).forEach(function (key) {
             if (cache.entries[key].expires <= current) delete cache.entries[key];
           });
-          cache.entries[name] = { expires: current + Math.min(ttl || SNAPSHOT_TTL_MS, MAX_CACHE_TTL_MS), written: current, value: value };
-          var serialize = function () { return JSON.stringify(cache); };
-          var serialized = serialize();
-          while ((Object.keys(cache.entries).length > MAX_CACHE_ENTRIES || serializedByteLength(serialized) > MAX_CACHE_BYTES) && Object.keys(cache.entries).length > 1) {
-            var oldest = Object.keys(cache.entries).filter(function (key) { return key !== name; }).sort(function (a, b) {
-              return cache.entries[a].written - cache.entries[b].written;
-            })[0];
-            if (!oldest) break;
-            delete cache.entries[oldest];
-            serialized = serialize();
+          entries.forEach(function (entry) {
+            var previous = cache.entries[entry.name];
+            var written = entry.writtenAt === undefined ? entry.observedAt : entry.writtenAt;
+            var currentOrder = nextOrders[entry.name];
+            if (previous && previous.value && previous.value.updated !== undefined &&
+                entry.value && entry.value.updated !== undefined && previous.value.updated > entry.value.updated) return;
+            if (currentOrder !== undefined && currentOrder > entry.order) return;
+            if (previous && previous.written > written) return;
+            var expires = entry.expiresAt === undefined
+              ? written + Math.min(entry.ttl || SNAPSHOT_TTL_MS, MAX_CACHE_TTL_MS)
+              : entry.expiresAt;
+            if (expires <= current) return;
+            nextOrders[entry.name] = entry.order;
+            cache.entries[entry.name] = { expires: expires, written: written, value: entry.value };
+          });
+          var serialized = JSON.stringify(cache);
+          var incoming = Object.create(null);
+          entries.forEach(function (entry) { incoming[entry.name] = entry.order; });
+          var orderedKeys = Object.keys(cache.entries).sort(function (a, b) {
+            var aIncoming = Object.prototype.hasOwnProperty.call(incoming, a);
+            var bIncoming = Object.prototype.hasOwnProperty.call(incoming, b);
+            if (aIncoming !== bIncoming) return aIncoming ? 1 : -1;
+            return cache.entries[a].written - cache.entries[b].written ||
+              (aIncoming && incoming[a] !== incoming[b] ? incoming[a] - incoming[b] : 0) ||
+              (a < b ? -1 : a > b ? 1 : 0);
+          });
+          while ((orderedKeys.length > MAX_CACHE_ENTRIES || serializedByteLength(serialized) > MAX_CACHE_BYTES) && orderedKeys.length) {
+            delete cache.entries[orderedKeys.shift()];
+            serialized = JSON.stringify(cache);
           }
           if (serializedByteLength(serialized) > MAX_CACHE_BYTES) return;
           if (!await persistedGenerationMatches(state)) {
@@ -419,11 +458,61 @@ globalThis.__ocStatusBundled = true;
             if (after && after.generation === state.cache_generation) await storage.removeItem(SNAPSHOT_CACHE_KEY);
             return;
           }
+          var boundedOrders = Object.create(null);
+          Object.keys(cache.entries).forEach(function (name) {
+            if (nextOrders[name] !== undefined) boundedOrders[name] = nextOrders[name];
+          });
+          cacheWriteRegistry = { generation: state.cache_generation, orders: boundedOrders };
           snapshotCacheContexts.set(state, { loaded: true, envelope: cache });
         } catch (_) { clearSnapshotCacheContext(state); }
       });
       cacheWriteChain = task.catch(function () {});
       return task;
+    }
+
+    function writeSnapshotCache(state, name, value, ttl, batch, timing) {
+      var ownBatch = !batch;
+      if (ownBatch) batch = newSnapshotCacheBatch();
+      timing = timing || {};
+      var entry = {
+        name: name, value: value, ttl: ttl, order: batch.order,
+        observedAt: timing.observedAt === undefined ? now() : timing.observedAt,
+        writtenAt: timing.writtenAt,
+        expiresAt: timing.expiresAt
+      };
+      if (!ownBatch) {
+        batch.entries[name] = entry;
+        return Promise.resolve();
+      }
+      return writeSnapshotCacheEntries(state, [entry]);
+    }
+
+    function newSnapshotCacheBatch() {
+      return { order: ++cacheEntrySequence, entries: Object.create(null) };
+    }
+
+    async function flushSnapshotCacheBatch(state, batch) {
+      var entries = Object.keys(batch.entries).map(function (name) { return batch.entries[name]; });
+      if (entries.length) await writeSnapshotCacheEntries(state, entries);
+    }
+
+    function sourceRead(state, path, coalesce) {
+      if (!coalesce) return api(state, path);
+      var key = connectionIdentity(state, path);
+      if (sourceReadInFlight[key]) return sourceReadInFlight[key];
+      var pending = api(state, path).finally(function () {
+        if (sourceReadInFlight[key] === pending) delete sourceReadInFlight[key];
+      });
+      sourceReadInFlight[key] = pending;
+      return pending;
+    }
+
+    function sourceGetSession(state, id) {
+      return sourceRead(state, sessionPath(id), true).then(function (response) {
+        var session = validSession(response && response.data);
+        if (session.id !== id) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned a different session.');
+        return session;
+      });
     }
 
     function sourceRefreshes() {
@@ -867,7 +956,7 @@ globalThis.__ocStatusBundled = true;
       return cursor;
     }
 
-    async function sessionsPage(state, cursor, bypassCache) {
+    async function sessionsPage(state, cursor, bypassCache, writeBatch, coalesceReads) {
       var params = 'limit=' + PAGE_LIMIT + '&parentID=null&archived=false';
       if (cursor !== null) params += '&cursor=' + encodeURIComponent(cursor);
       else params += '&order=desc';
@@ -880,7 +969,9 @@ globalThis.__ocStatusBundled = true;
           response.data.forEach(function (item) { validSession(item); });
         } catch (_) { response = null; cached = null; }
       }
-      if (!response) response = await api(state, '/session?' + params);
+      if (!response) response = await (coalesceReads && !bypassCache
+        ? sourceRead(state, '/session?' + params, true)
+        : api(state, '/session?' + params));
       if (!response || !Array.isArray(response.data) || !response.cursor || typeof response.cursor !== 'object' ||
           (response.cursor.next !== undefined && response.cursor.next !== null && typeof response.cursor.next !== 'string')) {
         throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid session data.');
@@ -890,7 +981,7 @@ globalThis.__ocStatusBundled = true;
       if (!cached) {
         await writeSnapshotCache(state, cacheName, {
           data: response.data.map(safeSessionSnapshot), cursor: { next: response.cursor.next }
-        });
+        }, undefined, writeBatch);
       }
       return response;
     }
@@ -928,9 +1019,9 @@ globalThis.__ocStatusBundled = true;
       return all;
     }
 
-    async function chatRows(state, cursor, includeInfo) {
+    async function chatRows(state, cursor, includeInfo, writeBatch, coalesceReads) {
       cursor = validateCursor(cursor);
-      var page = await sessionsPage(state, cursor);
+      var page = await sessionsPage(state, cursor, false, writeBatch, coalesceReads);
       var sessions = [];
       page.data.forEach(function (item) {
         if (!validateListSession(item)) return;
@@ -1022,7 +1113,7 @@ globalThis.__ocStatusBundled = true;
 
     async function uncachedActiveSnapshot(state, onValidated) {
       requireConnection(state);
-      var response = await api(state, '/session/active');
+      var response = await sourceRead(state, '/session/active', true);
       var activeMap = response && response.data;
       if (!isPlainObject(activeMap)) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid active session data.');
       var activeIDs = Object.keys(activeMap);
@@ -1032,8 +1123,9 @@ globalThis.__ocStatusBundled = true;
           throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid active session data.');
         }
       });
+      var activeMapObservedAt = now();
       if (onValidated) onValidated();
-      if (activeIDs.length === 0) return { sessions: [], attention: [], roots: [], attentionRoots: [] };
+      if (activeIDs.length === 0) return { sessions: [], attention: [], roots: [], attentionRoots: [], activeMapObservedAt: activeMapObservedAt };
 
       var limitRequest = createLimiter(4);
       var metadata = Object.create(null);
@@ -1042,7 +1134,7 @@ globalThis.__ocStatusBundled = true;
         if (metadata[id]) return metadata[id];
         metadataCount += 1;
         if (metadataCount > 200) throw makeError('PLUGIN_UNAVAILABLE', 'Too many sessions to inspect safely.');
-        metadata[id] = limitRequest(function () { return getSession(state, id); });
+        metadata[id] = limitRequest(function () { return sourceGetSession(state, id); });
         return metadata[id];
       }
       function parentOf(session) {
@@ -1072,8 +1164,8 @@ globalThis.__ocStatusBundled = true;
       }
       async function attentionFor(id) {
         var responses = await Promise.all([
-          limitRequest(function () { return api(state, sessionPath(id) + '/permission'); }),
-          limitRequest(function () { return api(state, sessionPath(id) + '/form'); })
+          limitRequest(function () { return sourceRead(state, sessionPath(id) + '/permission', true); }),
+          limitRequest(function () { return sourceRead(state, sessionPath(id) + '/form', true); })
         ]);
         var permissions = responses[0] && responses[0].data;
         var forms = responses[1] && responses[1].data;
@@ -1124,7 +1216,8 @@ globalThis.__ocStatusBundled = true;
         sessions: details,
         attention: details.map(function (detail) { return detail.attention; }),
         roots: Object.keys(rootIDs),
-        attentionRoots: Object.keys(attentionRoots)
+        attentionRoots: Object.keys(attentionRoots),
+        activeMapObservedAt: activeMapObservedAt
       };
     }
 
@@ -1158,7 +1251,7 @@ globalThis.__ocStatusBundled = true;
 
     async function activeSnapshot(state, onValidated) {
       requireConnection(state);
-      var key = state.cache_generation || '';
+      var key = connectionIdentity(state);
       {
         var cached = await readSnapshotCache(state, 'active');
         if (cached && Array.isArray(cached.sessions) && Array.isArray(cached.attention) && Array.isArray(cached.roots) && Array.isArray(cached.attentionRoots) &&
@@ -1197,6 +1290,7 @@ globalThis.__ocStatusBundled = true;
         }
       }
       if (activeSnapshotInFlight[key]) return activeSnapshotInFlight[key].then(function (value) { if (onValidated) onValidated(); return value; });
+      var cacheBatch = newSnapshotCacheBatch(state);
       var pending = uncachedActiveSnapshot(state, onValidated).then(async function (snapshot) {
         {
           var packed = {
@@ -1205,7 +1299,10 @@ globalThis.__ocStatusBundled = true;
             }),
             attention: snapshot.attention, roots: snapshot.roots, attentionRoots: snapshot.attentionRoots
           };
-          await writeSnapshotCache(state, 'active', packed);
+          writeSnapshotCache(state, 'active', packed, undefined, cacheBatch);
+          writeSnapshotCache(state, 'active-map', { ids: snapshot.sessions.map(function (detail) { return detail.session.id; }) },
+            SNAPSHOT_TTL_MS, cacheBatch, { writtenAt: snapshot.activeMapObservedAt, expiresAt: snapshot.activeMapObservedAt + SNAPSHOT_TTL_MS });
+          await flushSnapshotCacheBatch(state, cacheBatch);
         }
         return snapshot;
       }).finally(function () { delete activeSnapshotInFlight[key]; });
@@ -1273,7 +1370,7 @@ globalThis.__ocStatusBundled = true;
       }
     }
 
-    async function latestAssistantReply(state, id) {
+    async function latestAssistantReply(state, id, coalesceReads) {
       var chosen = null;
       var chosenText = '';
       var cursor = null;
@@ -1286,7 +1383,7 @@ globalThis.__ocStatusBundled = true;
         var path = sessionPath(id) + '/message?type=assistant&limit=' + amount;
         if (cursor === null) path += '&order=desc';
         else path += '&cursor=' + encodeURIComponent(cursor);
-        var response = await api(state, path);
+        var response = await (coalesceReads ? sourceRead(state, path, true) : api(state, path));
         if (!response || !Array.isArray(response.data) || response.data.length > amount || !response.cursor || typeof response.cursor !== 'object' ||
             (response.cursor.next !== undefined && response.cursor.next !== null && typeof response.cursor.next !== 'string')) {
           throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid assistant messages.');
@@ -1333,17 +1430,20 @@ globalThis.__ocStatusBundled = true;
       var cached = await readSnapshotCache(state, 'active-map');
       if (cached && Array.isArray(cached.ids) && cached.ids.length <= 100 && cached.ids.every(sessionID) &&
           cached.ids.every(function (id, index) { return cached.ids.indexOf(id) === index; })) return cached.ids;
-      var key = state.cache_generation + '|' + state.url + '|' + state.username;
+      var key = connectionIdentity(state);
       if (sourceActiveMapInFlight[key]) return sourceActiveMapInFlight[key];
       var pending = (async function () {
-        var response = await api(state, '/session/active');
+        var response = await sourceRead(state, '/session/active', true);
         var map = response && response.data;
         if (!isPlainObject(map) || Object.keys(map).length > 100) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid active session data.');
         var ids = Object.keys(map);
         ids.forEach(function (id) {
           if (!sessionID(id) || !isPlainObject(map[id]) || map[id].type !== 'running') throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid active session data.');
         });
-        await writeSnapshotCache(state, 'active-map', { ids: ids }, SNAPSHOT_TTL_MS);
+        var observedAt = now();
+        await writeSnapshotCache(state, 'active-map', { ids: ids }, SNAPSHOT_TTL_MS, null, {
+          writtenAt: observedAt, expiresAt: observedAt + SNAPSHOT_TTL_MS
+        });
         return ids;
       })();
       sourceActiveMapInFlight[key] = pending;
@@ -1351,7 +1451,7 @@ globalThis.__ocStatusBundled = true;
       finally { if (sourceActiveMapInFlight[key] === pending) delete sourceActiveMapInFlight[key]; }
     }
 
-    async function sourceAssistantReply(state, id, session) {
+    async function sourceAssistantReply(state, id, session, writeBatch) {
       var updated = session && session.time && session.time.updated;
       var cached = await readSnapshotCache(state, 'reply:' + id);
       if (cached && Object.keys(cached).sort().join(',') === 'completed,created,failed,finish,id,text,updated' && cached.failed === false &&
@@ -1366,19 +1466,19 @@ globalThis.__ocStatusBundled = true;
           }
         } catch (_) { /* failure must refresh rather than serve cache */ }
       }
-      var reply = await latestAssistantReply(state, id);
+      var reply = await latestAssistantReply(state, id, true);
       if (reply && reply.newestID === reply.message.id && typeof reply.message.time.completed === 'number' && Number.isFinite(reply.message.time.completed) && reply.message.time.completed >= 0 && !reply.message.error && reply.message.finish !== 'error' &&
           typeof updated === 'number' && Number.isFinite(updated) && updated >= 0 && typeof reply.message.time.created === 'number' && Number.isFinite(reply.message.time.created) && reply.message.time.created >= 0) {
         await writeSnapshotCache(state, 'reply:' + id, {
           id: reply.message.id, text: unicodePrefix(reply.text, 4096), created: reply.message.time.created,
           completed: reply.message.time.completed, updated: updated, finish: reply.message.finish || 'stop', failed: false
-        }, 60000);
+        }, 60000, writeBatch);
       }
       return reply;
     }
 
     function replyInstances(state, id) {
-      return getSession(state, id).then(async function (session) {
+      return sourceGetSession(state, id).then(async function (session) {
         var reply = await sourceAssistantReply(state, id, session);
         if (!reply) return [];
         var chosen = reply.message;
@@ -1423,7 +1523,8 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function repliesInstances(state) {
-      var page = await chatRows(state, null, true);
+      var writeBatch = newSnapshotCacheBatch(state);
+      var page = await chatRows(state, null, true, writeBatch, true);
       var recent = page.sessions;
       var byID = Object.create(null);
       recent.forEach(function (row) {
@@ -1454,7 +1555,7 @@ globalThis.__ocStatusBundled = true;
           return limit(async function () {
             var meta = entry.meta;
             if (!meta) {
-              var session = await getSession(state, entry.id);
+              var session = await sourceGetSession(state, entry.id);
               meta = {
                 session_id: session.id,
                 title: titleOf(session),
@@ -1462,7 +1563,7 @@ globalThis.__ocStatusBundled = true;
                 url: sessionURL(state.url, session.id), sessionInfo: session
               };
             }
-            var reply = await sourceAssistantReply(state, meta.session_id, meta.sessionInfo);
+            var reply = await sourceAssistantReply(state, meta.session_id, meta.sessionInfo, writeBatch);
             return { instance: repliesInstance(state, meta, reply, defaultID), reply: reply, sessionId: meta.session_id };
           });
         }));
@@ -1470,6 +1571,7 @@ globalThis.__ocStatusBundled = true;
         limit.stop(err);
         throw err;
       }
+      await flushSnapshotCacheBatch(state, writeBatch);
       if (state.reply_alerts && notificationsSupported()) await processReplyAlerts(state, entries);
       return { validUntilMs: now() + 60000, instances: entries.map(function (entry) { return entry.instance; }) };
     }
@@ -1485,7 +1587,7 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function pendingPermissions(state) {
-      var response = await api(state, '/permission/request');
+      var response = await sourceRead(state, '/permission/request', true);
       if (!response || !Array.isArray(response.data)) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid permission data.');
       return response.data.map(validPermissionRequest);
     }
@@ -1499,7 +1601,7 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function pendingForms(state) {
-      var response = await api(state, '/form');
+      var response = await sourceRead(state, '/form', true);
       if (!response || !Array.isArray(response.data)) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid question data.');
       return response.data.map(validFormSummary);
     }
@@ -1528,7 +1630,7 @@ globalThis.__ocStatusBundled = true;
       var limit = createLimiter(4);
       try {
         await Promise.all(missing.map(async function (id) {
-          var session = await limit(function () { return getSession(state, id); });
+          var session = await limit(function () { return sourceGetSession(state, id); });
           metas[id] = metaFromSession(state, session);
         }));
       } catch (err) {
@@ -1567,7 +1669,8 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function chatStatusInstances(state) {
-      var loaded = await Promise.all([chatRows(state, null, true), pendingPermissions(state), pendingForms(state)]);
+      var writeBatch = newSnapshotCacheBatch(state);
+      var loaded = await Promise.all([chatRows(state, null, true, writeBatch, true), pendingPermissions(state), pendingForms(state)]);
       var recent = loaded[0].sessions;
       var permissions = loaded[1];
       var forms = loaded[2];
@@ -1598,7 +1701,7 @@ globalThis.__ocStatusBundled = true;
       try {
         instances = await Promise.all(ids.map(function (id) {
           return limit(async function () {
-            var reply = await sourceAssistantReply(state, id, metas[id].sessionInfo);
+            var reply = await sourceAssistantReply(state, id, metas[id].sessionInfo, writeBatch);
             return chatStatusInstance(state, metas[id], reply, permissionCounts[id] || 0, questionCounts[id] || 0, defaultID);
           });
         }));
@@ -1606,6 +1709,7 @@ globalThis.__ocStatusBundled = true;
         limit.stop(err);
         throw err;
       }
+      await flushSnapshotCacheBatch(state, writeBatch);
       return { validUntilMs: now() + 20000, instances: instances };
     }
 
@@ -2193,7 +2297,7 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function questionInstances(state) {
-      var response = await api(state, '/session/active');
+      var response = await sourceRead(state, '/session/active', true);
       var active = response && response.data;
       if (!isPlainObject(active) || Object.keys(active).length > 100) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid active session data.');
       var ids = Object.keys(active);
@@ -2208,7 +2312,7 @@ globalThis.__ocStatusBundled = true;
       try {
         result = await Promise.all(ids.map(function (id) {
           return limit(async function () {
-            var formsResponse = await api(state, sessionPath(id) + '/form');
+            var formsResponse = await sourceRead(state, sessionPath(id) + '/form', true);
             if (!formsResponse || !Array.isArray(formsResponse.data)) throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid question data.');
             total += formsResponse.data.length;
             if (total > 200) throw makeError('PLUGIN_UNAVAILABLE', 'Too many questions to inspect safely.');

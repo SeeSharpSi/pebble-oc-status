@@ -265,6 +265,9 @@ static uint32_t oc_inbox_capacity(void) {
 #ifndef OC_STATUS_ANIMATION_TEST
 
 #include <pebble.h>
+#ifndef PBL_PLATFORM_APLITE
+#include "list-protocol.h"
+#endif
 
 typedef struct {
   char id[SESSION_ID_LEN];
@@ -286,6 +289,9 @@ static Session s_sessions[MAX_SESSIONS];
 static Session s_incoming[MAX_SESSIONS];
 static int s_session_count;
 static int s_incoming_count;
+#ifndef PBL_PLATFORM_APLITE
+static OcListProtocolState s_list_v2;
+#endif
 static bool s_list_loading = true;
 static bool s_have_list;
 static bool s_list_visible;
@@ -450,14 +456,15 @@ static void draw_reason_dot(GContext *ctx, GPoint center, uint8_t flags, bool hi
   }
 #endif
 }
-static void copy_clean(char *dst, size_t cap, const char *src, bool one_line) {
+static void copy_clean_n(char *dst, size_t cap, const char *src, size_t length,
+                         bool one_line) {
   if (!dst || cap == 0) return;
   dst[0] = '\0';
   if (!src) return;
   size_t out = 0;
   bool space = false;
-  for (const char *p = src; *p && out + 1 < cap; p++) {
-    unsigned char c = (unsigned char)*p;
+  for (size_t i = 0; i < length && out + 1 < cap; i++) {
+    unsigned char c = (unsigned char)src[i];
     if (one_line && (c == '\n' || c == '\r' || c == '\t')) c = ' ';
     if (c < 0x20 && c != '\n' && c != '\t') continue;
     if (one_line && c == ' ') {
@@ -483,6 +490,10 @@ static void copy_clean(char *dst, size_t cap, const char *src, bool one_line) {
   dst[out] = '\0';
 }
 
+static void copy_clean(char *dst, size_t cap, const char *src, bool one_line) {
+  copy_clean_n(dst, cap, src, src ? strlen(src) : 0, one_line);
+}
+
 static int tuple_int(DictionaryIterator *iter, uint32_t key, int fallback) {
   Tuple *t = dict_find(iter, key);
   if (!t) return fallback;
@@ -491,6 +502,32 @@ static int tuple_int(DictionaryIterator *iter, uint32_t key, int fallback) {
   if (t->type == TUPLE_CSTRING) return atoi(t->value->cstring);
   return fallback;
 }
+
+#ifndef PBL_PLATFORM_APLITE
+static bool tuple_packed_int(DictionaryIterator *iter, uint32_t key, int *value) {
+  Tuple *tuple = dict_find(iter, key);
+  if (!tuple || !value) return false;
+  if (tuple->type == TUPLE_INT) {
+    if (tuple->value->int32 < 0) return false;
+    *value = (int)tuple->value->int32;
+    return true;
+  }
+  if (tuple->type == TUPLE_UINT) {
+    if (tuple->value->uint32 > INT32_MAX) return false;
+    *value = (int)tuple->value->uint32;
+    return true;
+  }
+  if (tuple->type == TUPLE_CSTRING) {
+    uint32_t parsed;
+    if (!oc_list_parse_metadata_text(tuple->value->cstring, tuple->length, &parsed)) {
+      return false;
+    }
+    *value = (int)parsed;
+    return true;
+  }
+  return false;
+}
+#endif
 
 static const char *tuple_string(DictionaryIterator *iter, uint32_t key, const char *fallback) {
   Tuple *t = dict_find(iter, key);
@@ -674,6 +711,9 @@ static void write_protocol_capabilities(DictionaryIterator *out) {
   // size is the value actually passed to app_message_open, so both sides cannot drift.
   dict_write_uint32(out, MESSAGE_KEY_reply_cap, oc_reply_capacity());
   dict_write_uint32(out, MESSAGE_KEY_inbox_size, oc_inbox_capacity());
+#ifndef PBL_PLATFORM_APLITE
+  dict_write_uint8(out, MESSAGE_KEY_list_v2, 1);
+#endif
 }
 
 static void list_select(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
@@ -2137,6 +2177,9 @@ static void append_question_description(const char *chunk) {
 
 static void handle_list_begin(DictionaryIterator *iter) {
   s_incoming_count = 0;
+#ifndef PBL_PLATFORM_APLITE
+  oc_list_protocol_reset(&s_list_v2);
+#endif
   // Keep the current rows visible while the replacement list arrives. Clearing here caused the
   // "Connecting..." flash on every update.
   if (!s_have_list) {
@@ -2159,6 +2202,123 @@ static void handle_list_session(DictionaryIterator *iter) {
       tuple_int(iter, MESSAGE_KEY_subagent_count, 0));
   if (index + 1 > s_incoming_count) s_incoming_count = index + 1;
 }
+
+#ifndef PBL_PLATFORM_APLITE
+static bool parse_list_rows(const char *data, int length, int *row_count) {
+  const char *p = data;
+  const char *end = data + length;
+  while (p < end) {
+    OcListRowView row;
+    if (!oc_list_decode_row(p, (size_t)(end - p), &row) ||
+        row.name_len > (SESSION_NAME_LEN - 1) * 4 ||
+        *row_count >= MAX_SESSIONS) return false;
+    Session *session = &s_incoming[*row_count];
+    copy_clean_n(session->id, sizeof(session->id), row.id, row.id_len, true);
+    copy_clean_n(session->name, sizeof(session->name), row.name, row.name_len, true);
+    session->flags = row.flags;
+    session->subagent_count = row.subagents;
+    p += row.consumed;
+    (*row_count)++;
+  }
+  return p == end;
+}
+#endif
+
+static void commit_incoming_list(const char *status) {
+  memcpy(s_sessions, s_incoming, sizeof(s_sessions));
+  s_session_count = s_incoming_count;
+  if (s_session_count > MAX_SESSIONS) s_session_count = MAX_SESSIONS;
+  s_list_loading = false;
+  s_have_list = true;
+  if (s_connect_timer) {
+    app_timer_cancel(s_connect_timer);
+    s_connect_timer = NULL;
+  }
+  if (status) {
+    copy_clean(s_status_text, sizeof(s_status_text), status, true);
+  } else {
+    snprintf(s_status_text, sizeof(s_status_text), "%d session%s", s_session_count,
+             s_session_count == 1 ? "" : "s");
+  }
+  bool detail_found = false;
+  for (int i = 0; i < s_session_count; i++) {
+    if (s_detail_session[0] && strcmp(s_sessions[i].id, s_detail_session) == 0) {
+      s_detail_flags = s_sessions[i].flags;
+      s_detail_subagent_count = s_detail_open ? s_sessions[i].subagent_count : 0;
+      detail_found = true;
+      break;
+    }
+  }
+  if (!detail_found) {
+    s_detail_flags = 0;
+    s_detail_subagent_count = 0;
+  }
+  if (s_detail_open) layout_detail_header();
+  list_recalc_spinner();
+  if (s_list_menu) menu_layer_reload_data(s_list_menu);
+  if (s_footer_layer) layer_mark_dirty(s_footer_layer);
+}
+
+#ifndef PBL_PLATFORM_APLITE
+static void handle_list_v2(DictionaryIterator *iter) {
+  int snapshot, sequence, frames, expected;
+  if (!tuple_packed_int(iter, MESSAGE_KEY_list_snapshot, &snapshot) || snapshot <= 0 ||
+      !tuple_packed_int(iter, MESSAGE_KEY_list_sequence, &sequence) ||
+      !tuple_packed_int(iter, MESSAGE_KEY_list_frames, &frames) ||
+      !tuple_packed_int(iter, MESSAGE_KEY_list_count, &expected)) {
+    oc_list_protocol_reset(&s_list_v2);
+    s_incoming_count = 0;
+    return;
+  }
+  Tuple *rows = dict_find(iter, MESSAGE_KEY_list_rows);
+  if (!rows || rows->type != TUPLE_CSTRING || rows->length < 1) {
+    oc_list_protocol_reset(&s_list_v2);
+    s_incoming_count = 0;
+    return;
+  }
+  size_t tuple_len = (size_t)rows->length;
+  const char *row_data = rows->value->cstring;
+  size_t rows_len;
+  if (!oc_list_tuple_payload(row_data, tuple_len, &rows_len)) {
+    oc_list_protocol_reset(&s_list_v2);
+    s_incoming_count = 0;
+    return;
+  }
+  if (!oc_list_protocol_begin(&s_list_v2, (uint32_t)snapshot,
+                              sequence, frames, expected)) {
+    s_incoming_count = 0;
+    return;
+  }
+  if (sequence == 0) {
+    s_incoming_count = 0;
+  }
+  if (!parse_list_rows(row_data, (int)rows_len, &s_incoming_count)) {
+    oc_list_protocol_reset(&s_list_v2);
+    s_incoming_count = 0;
+    return;
+  }
+  if (!oc_list_protocol_finish(&s_list_v2)) return;
+  if (s_incoming_count != s_list_v2.expected) {
+    oc_list_protocol_reset(&s_list_v2);
+    s_incoming_count = 0;
+    return;
+  }
+  Tuple *status = dict_find(iter, MESSAGE_KEY_status_text);
+  const char *footer = NULL;
+  if (status) {
+    size_t footer_length;
+    if (status->type != TUPLE_CSTRING ||
+        !oc_list_tuple_payload(status->value->cstring, status->length, &footer_length)) {
+      oc_list_protocol_reset(&s_list_v2);
+      s_incoming_count = 0;
+      return;
+    }
+    footer = status->value->cstring;
+  }
+  // Commit only after every sequence and row has validated.
+  commit_incoming_list(footer);
+}
+#endif
 
 static bool list_has_visible_spinner(void) {
   if (!s_list_menu || s_session_count <= 0) return false;
@@ -2240,42 +2400,7 @@ static void app_focus_did_change(bool in_focus) {
 }
 
 static void handle_list_end(DictionaryIterator *iter) {
-  memcpy(s_sessions, s_incoming, sizeof(s_sessions));
-  s_session_count = s_incoming_count;
-  if (s_session_count > MAX_SESSIONS) s_session_count = MAX_SESSIONS;
-  s_list_loading = false;
-  s_have_list = true;
-  if (s_connect_timer) {
-    app_timer_cancel(s_connect_timer);
-    s_connect_timer = NULL;
-  }
-
-  const char *status = tuple_string(iter, MESSAGE_KEY_status_text, NULL);
-  if (status) {
-    copy_clean(s_status_text, sizeof(s_status_text), status, true);
-  } else {
-    snprintf(s_status_text, sizeof(s_status_text), "%d session%s", s_session_count,
-             s_session_count == 1 ? "" : "s");
-  }
-
-  bool detail_found = false;
-  for (int i = 0; i < s_session_count; i++) {
-    if (s_detail_session[0] && strcmp(s_sessions[i].id, s_detail_session) == 0) {
-      s_detail_flags = s_sessions[i].flags;
-      s_detail_subagent_count = s_detail_open ? s_sessions[i].subagent_count : 0;
-      detail_found = true;
-      break;
-    }
-  }
-  if (!detail_found) {
-    s_detail_flags = 0;
-    s_detail_subagent_count = 0;
-  }
-  if (s_detail_open) layout_detail_header();
-
-  list_recalc_spinner();
-  if (s_list_menu) menu_layer_reload_data(s_list_menu);
-  if (s_footer_layer) layer_mark_dirty(s_footer_layer);
+  commit_incoming_list(tuple_string(iter, MESSAGE_KEY_status_text, NULL));
 }
 
 static void open_reply_clear(void) {
@@ -2630,6 +2755,12 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     handle_list_begin(iter);
     return;
   }
+#ifndef PBL_PLATFORM_APLITE
+  if (tuple_present(iter, MESSAGE_KEY_list_snapshot)) {
+    handle_list_v2(iter);
+    return;
+  }
+#endif
   if (tuple_int(iter, MESSAGE_KEY_list_end, 0)) {
     handle_list_end(iter);
     return;
@@ -2697,18 +2828,25 @@ static void send_hello(void *data) {
   s_connect_timer = NULL;
   OcOpenReplyHelloAction action = oc_open_reply_hello_action(s_have_list,
                                                               s_open_reply_pending);
+#ifdef PBL_PLATFORM_APLITE
   if (action == OC_OPEN_REPLY_HELLO_SKIP) return;
+#endif
   DictionaryIterator *out;
   if (app_message_outbox_begin(&out) == APP_MSG_OK) {
     if (action == OC_OPEN_REPLY_HELLO_TOKEN_ONLY) {
       dict_write_int32(out, MESSAGE_KEY_open_reply, (int32_t)s_open_reply_token);
     } else {
-      dict_write_uint8(out, MESSAGE_KEY_req, 2);
+      if (action == OC_OPEN_REPLY_HELLO_NORMAL) dict_write_uint8(out, MESSAGE_KEY_req, 2);
       if (s_open_reply_pending) {
         dict_write_int32(out, MESSAGE_KEY_open_reply, (int32_t)s_open_reply_token);
       }
+#ifdef PBL_PLATFORM_APLITE
       write_protocol_capabilities(out);
+#endif
     }
+#ifndef PBL_PLATFORM_APLITE
+    write_protocol_capabilities(out);
+#endif
     app_message_outbox_send();
   }
   if (action == OC_OPEN_REPLY_HELLO_NORMAL) {
