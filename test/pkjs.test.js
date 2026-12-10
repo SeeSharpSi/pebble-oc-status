@@ -119,7 +119,7 @@ function harness(options = {}) {
 
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'pkjs', 'index.js'), 'utf8'), sandbox);
   Pebble.addEventListener('ready', handlers.ready);
-  handlers.ready({});
+  if (!options.deferReady) handlers.ready({});
   function runTimerWithDelay(delay) {
     const entry = Array.from(timers.entries()).find(([, timer]) => timer.delay === delay);
     if (!entry) return false;
@@ -131,7 +131,9 @@ function harness(options = {}) {
   try {
     savedSettings = JSON.parse((options.storage || {})['ocstatus.settings.v1'] || '{}');
   } catch (error) {}
-  if (!options.deferStartup && !savedSettings.poll_rate) runTimerWithDelay(1500);
+  if (!options.deferStartup && !options.deferReady && !savedSettings.poll_rate) {
+    runTimerWithDelay(1500);
+  }
 
   function fire(category, item, envelope) {
     const subscription = subscriptions.find((entry) => entry.category === category && entry.item === item);
@@ -545,6 +547,393 @@ test('native launch read failure leaves active subscription fallback and status 
   assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_fallback'));
 });
 
+test('explicit refresh starts or reuses one active read and ignores repeated hellos', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1);
+
+  h.watch({ req: 1 });
+  h.watch({ req: 1 });
+  h.watch({ req: 2 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1,
+    'explicit refresh reuses the in-flight launch read');
+
+  h.resolveRead('active_session', { instances: [session('ses_refresh', 'Explicit run')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_refresh'));
+
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 2,
+    'a settled launch read does not suppress a later explicit refresh');
+  h.watch({ req: 2 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 2,
+    'repeated hellos add no request');
+
+  h.resolveRead('active_session', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  const refreshed = listRows(h.takeSent()).find((row) => row.session_id === 'ses_refresh');
+  assert.ok(refreshed);
+  assert.equal(refreshed.session_flags & 1, 0, 'valid empty snapshot clears the running state');
+});
+
+test('repeated explicit refreshes publish one snapshot from the shared read', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  let instanceReads = 0;
+  const instances = [];
+  Object.defineProperty(instances, '0', {
+    enumerable: true,
+    get() {
+      instanceReads += 1;
+      return session('ses_once', 'Once');
+    }
+  });
+  instances.length = 1;
+
+  h.watch({ req: 1 });
+  h.watch({ req: 1 });
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1);
+  h.resolveRead('active_session', { instances });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(instanceReads, 1, 'one onActive pass for the shared physical request');
+});
+
+test('explicit refresh reads active immediately in manual polling mode', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 60 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [] },
+      chat_status: { instances: [] },
+      question: { instances: [] }
+    }
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1);
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'explicit refresh does not wait for the sixty-second poll timer');
+  assert.ok(h.takeSent().length > 0, 'cached list still resends immediately');
+});
+
+test('explicit active refresh failure leaves the running row intact', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  h.resolveRead('active_session', { instances: [session('ses_keep', 'Keep running')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  h.takeSent();
+  h.rejectRead('active_session', { code: 'PLUGIN_UNAVAILABLE' });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+
+  const kept = listRows(h.takeSent()).find((row) => row.session_id === 'ses_keep');
+  assert.ok(kept);
+  assert.ok(kept.session_flags & 1, 'failed refresh does not masquerade as an empty snapshot');
+});
+
+test('explicit refresh defers to a newer live active subscription', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  h.fire('opencode', 'active_session', {
+    validUntilMs: 3000,
+    instances: [session('ses_live', 'Live run')]
+  });
+  h.resolveRead('active_session', {
+    validUntilMs: 1000,
+    instances: [session('ses_launch_old', 'Old launch')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 2);
+  h.resolveRead('active_session', {
+    validUntilMs: 2000,
+    instances: [session('ses_refresh_old', 'Old refresh')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const rows = listRows(h.takeSent()).map((row) => row.session_id);
+  assert.ok(rows.includes('ses_live'));
+  assert.equal(rows.includes('ses_refresh_old'), false);
+});
+
+test('explicit refresh applies a no-timestamp snapshot newer than a prior subscription', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  h.resolveRead('active_session', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.fire('opencode', 'active_session', {
+    instances: [session('ses_live_before', 'Live before')]
+  });
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 2);
+  h.resolveRead('active_session', {
+    instances: [session('ses_refresh_after', 'Refresh after')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const rows = listRows(h.takeSent());
+  assert.ok(rows.some((row) => row.session_id === 'ses_refresh_after' &&
+    row.session_flags & 1), 'explicit snapshot replaces the older subscription state');
+});
+
+test('explicit no-timestamp snapshot defers to a subscription updated during the read', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  h.resolveRead('active_session', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.fire('opencode', 'active_session', {
+    instances: [session('ses_live_before', 'Live before')]
+  });
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  h.fire('opencode', 'active_session', {
+    instances: [session('ses_live_during', 'Live during')]
+  });
+  h.takeSent();
+  h.resolveRead('active_session', {
+    instances: [session('ses_refresh_stale', 'Refresh stale')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_refresh_stale'), false,
+    'a no-timestamp refresh cannot overwrite a live update that landed during the read');
+});
+
+test('finite explicit refresh defers to a no-timestamp subscription updated during the read', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  h.resolveRead('active_session', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  h.fire('opencode', 'active_session', {
+    instances: [session('ses_live_no_ts', 'Live no timestamp')]
+  });
+  h.takeSent();
+  h.resolveRead('active_session', {
+    validUntilMs: 5000,
+    instances: [session('ses_finite_during', 'Finite during')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  h.watch({ req: 2 });
+  const rows = listRows(h.takeSent());
+  assert.ok(rows.some((row) => row.session_id === 'ses_live_no_ts' &&
+    row.session_flags & 1), 'live no-timestamp snapshot stays current');
+  assert.equal(rows.some((row) => row.session_id === 'ses_finite_during'), false,
+    'finite response cannot jump ahead of a subscription that advanced during the read');
+});
+
+test('descending live timestamp is rejected without advancing the subscription revision', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  h.resolveRead('active_session', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.fire('opencode', 'active_session', {
+    validUntilMs: 5000,
+    instances: [session('ses_live_newest', 'Live newest')]
+  });
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  h.fire('opencode', 'active_session', {
+    validUntilMs: 4000,
+    instances: [session('ses_live_descending', 'Live descending')]
+  });
+  h.takeSent();
+  h.resolveRead('active_session', {
+    instances: [session('ses_explicit_after_reject', 'Explicit after reject')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  h.watch({ req: 2 });
+  const rows = listRows(h.takeSent());
+  assert.equal(rows.some((row) => row.session_id === 'ses_live_descending'), false,
+    'descending live snapshot is rejected');
+  assert.ok(rows.some((row) => row.session_id === 'ses_explicit_after_reject' &&
+    row.session_flags & 1),
+    'rejected live snapshot did not advance the revision blocking the explicit read');
+});
+
+test('explicit refresh falls back to a one-shot subscription on older SDKs', async () => {
+  const h = harness({ noReadSource: true, deferStartup: true });
+  assert.equal(h.subscriptions.filter((entry) => entry.item === 'active_session').length, 1);
+  h.takeSent();
+
+  h.watch({ req: 1 });
+  let reads = h.subscriptions.filter((entry) => entry.item === 'active_session');
+  assert.equal(reads.length, 2, 'explicit refresh starts one temporary subscription');
+  const refresh = reads[reads.length - 1];
+  assert.equal(refresh.maxStalenessMs, 0);
+  h.watch({ req: 2 });
+  assert.equal(h.subscriptions.filter((entry) => entry.item === 'active_session').length, 2,
+    'repeated hellos do not add fallback reads');
+
+  refresh.onData({ instances: [session('ses_fallback_refresh', 'Fallback refresh')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_fallback_refresh'));
+
+  h.watch({ req: 1 });
+  reads = h.subscriptions.filter((entry) => entry.item === 'active_session');
+  assert.equal(reads.length, 2, 'a settled one-shot does not suppress the next explicit refresh');
+  reads[reads.length - 1].onError({ code: 'PLUGIN_UNAVAILABLE' });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  const kept = listRows(h.takeSent()).find((row) => row.session_id === 'ses_fallback_refresh');
+  assert.ok(kept);
+  assert.ok(kept.session_flags & 1, 'failed fallback read leaves the last snapshot intact');
+});
+
+test('native read watchdog releases an unanswered request and ignores its late result', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1);
+
+  assert.equal(h.runTimerWithDelay(25000), true, 'native read is bounded');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 2,
+    'watchdog clears the in-flight slot for the next read');
+
+  h.resolveRead('active_session', {
+    instances: [session('ses_late_native', 'Late native')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_late_native'), false,
+    'a result arriving after the watchdog is ignored');
+
+  h.resolveRead('active_session', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  const rows = listRows(h.takeSent());
+  assert.equal(rows.some((row) => row.session_id === 'ses_late_native'), false,
+    'late native snapshot was never cached');
+});
+
+test('ready after message-first startup keeps one read and one subscription set', () => {
+  const h = harness({ deferReady: true, deferStartup: true });
+  assert.equal(h.subscriptions.length, 0);
+
+  h.watch({ req: 2 });
+  h.watch({ req: 2 });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1);
+  const items = h.subscriptions.map((entry) => entry.item);
+
+  h.handlers.ready({});
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1,
+    'ready reuses the message-first launch read');
+  assert.deepEqual(h.subscriptions.map((entry) => entry.item), items,
+    'ready does not resubscribe sources already started by the hello');
+
+  const manual = harness({ deferReady: true, storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) } });
+  manual.watch({ req: 2 });
+  assert.equal(manual.reads.filter((request) => request.item === 'active_session').length, 1);
+  manual.handlers.ready({});
+  assert.equal(manual.reads.filter((request) => request.item === 'active_session').length, 1,
+    'manual startup is not repeated when ready follows a hello');
+});
+
+test('ready false stops runtime readers and ready true restarts them', async () => {
+  const h = harness({
+    noReadSource: true,
+    deferReady: true,
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) }
+  });
+  h.watch({ req: 2 });
+  const oldActive = h.subscriptions.find((entry) => entry.item === 'active_session');
+  assert.ok(oldActive);
+  assert.deepEqual(h.subscriptions.map((entry) => entry.item),
+    ['active_session', 'configured', 'chats']);
+
+  h.setInstalled(false);
+  h.handlers.ready({});
+  assert.equal(h.subscriptions.length, 0, 'runtime subscriptions and pending reads are gone');
+  assert.equal(h.runTimerWithDelay(10000), false, 'activity timer is stopped');
+  assert.equal(h.runTimerWithDelay(1500), false, 'startup gate timer is stopped');
+  h.takeSent();
+  oldActive.onData({ instances: [session('ses_ready_stale', 'Ready stale')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_ready_stale'), false,
+    'cancelled scheduling read cannot publish after ready false');
+
+  h.setInstalled(true);
+  h.handlers.ready({});
+  const newActive = h.subscriptions.find((entry) => entry.item === 'active_session');
+  assert.ok(newActive);
+  assert.notEqual(newActive, oldActive, 'ready true starts a fresh scheduling read');
+  assert.deepEqual(h.subscriptions.map((entry) => entry.item),
+    ['active_session', 'configured', 'chats']);
+});
+
+test('ready false stops reconnect and ready true restarts the launch read', async () => {
+  const h = harness({ deferReady: true, deferStartup: true, deferReads: ['active_session'] });
+  h.watch({ req: 2 });
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1);
+  const retired = h.subscriptions.find((entry) => entry.item === 'chats');
+  assert.ok(retired);
+  retired.onError({ code: 'UNKNOWN', message: 'OpenCode was updated or removed; subscribe again' });
+
+  h.setInstalled(false);
+  h.handlers.ready({});
+  assert.equal(h.subscriptions.length, 0);
+  assert.equal(h.runTimerWithDelay(3000), false, 'retired-source reconnect is stopped');
+  h.takeSent();
+  h.resolveRead('active_session', { instances: [session('ses_old_runtime', 'Old runtime')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_old_runtime'), false,
+    'old runtime read cannot publish after ready false');
+
+  h.setInstalled(true);
+  h.handlers.ready({});
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'ready true resets the launch guard and starts a new read');
+  h.resolveRead('active_session', { instances: [session('ses_new_runtime', 'New runtime')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_new_runtime'));
+});
+
+test('same-UUID ready recovery starts a new native read and ignores the old runtime result', async () => {
+  const h = harness({ deferReady: true, deferStartup: true, deferReads: ['active_session'] });
+  h.watch({ req: 2 });
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1);
+
+  h.setInstalled(false);
+  h.handlers.ready({});
+  h.setInstalled(true);
+  h.handlers.ready({});
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'same-UUID recovery starts one new native read despite the pending old one');
+
+  h.takeSent();
+  h.resolveRead('active_session', {
+    instances: [session('ses_old_probe', 'Old probe')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_old_probe'), false,
+    'old runtime native result cannot publish into the recovered runtime');
+
+  h.resolveRead('active_session', {
+    instances: [session('ses_new_probe', 'New probe')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_new_probe'));
+
+  const readCount = h.reads.length;
+  h.handlers.ready({});
+  assert.equal(h.reads.length, readCount,
+    'same-UUID ready while running remains idempotent');
+});
+
 test('startup badge sources fill in after core session list publishes', () => {
   const h = harness({ deferStartup: true });
   h.fire('agent', 'chats', { instances: [chat('ses_badge', 'Badge session')] });
@@ -584,6 +973,26 @@ test('mode switch ignores stale startup callbacks and cancels delayed detail sub
   assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_stale'), false);
 });
 
+test('mode switch reuses one outstanding native read instead of stacking requests', async () => {
+  const h = harness({ deferStartup: true, deferReads: ['active_session'] });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1);
+
+  h.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 10 })) });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1,
+    'manual startup joins the outstanding native read');
+  h.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 30 })) });
+  assert.equal(h.reads.filter((request) => request.item === 'active_session').length, 1,
+    'a rapid cadence change does not stack another native request');
+  h.takeSent();
+
+  h.resolveRead('active_session', {
+    instances: [session('ses_mode_read', 'Mode read')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_mode_read'),
+    'current manual generation owns the shared native result');
+});
+
 test('manual polling stages first detail reads after core and preserves later poll cadence', async () => {
   const h = harness({
     storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
@@ -602,11 +1011,58 @@ test('manual polling stages first detail reads after core and preserves later po
   ]);
   assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_manual'), 'core list publishes');
   assert.equal(h.runTimerWithDelay(1500), false, 'core completion clears startup fallback');
-  assert.equal(h.runTimerWithDelay(10000), true, 'next poll retains configured 10-second cadence');
+  h.advanceTime(10000);
+  h.runTimers();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.reads.slice(5).map((read) => read.item), [
-    'configured', 'chats', 'active_session', 'chat_status', 'question'
-  ]);
+    'active_session', 'configured', 'chats', 'chat_status', 'question'
+  ], 'independent active refresh and the normal poll share one 10-second cadence');
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'the periodic poll does not repeat activity work');
+});
+
+test('manual startup active read is shared by the ten-second activity timer', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      chat_status: { instances: [] },
+      question: { instances: [] }
+    },
+    deferReads: ['active_session']
+  });
+  let instanceReads = 0;
+  const instances = [];
+  Object.defineProperty(instances, '0', {
+    enumerable: true,
+    get() {
+      instanceReads += 1;
+      return session('ses_startup_pending', 'Startup pending');
+    }
+  });
+  instances.length = 1;
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1);
+
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true, 'activity timer is due while startup active is pending');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1,
+    'the activity tick leaves the pending startup read single-flight');
+  assert.equal(h.reads.filter((read) => read.item === 'chat_status').length, 0,
+    'startup gate still waits for the shared active read');
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true,
+    'fixed activity tick remains scheduled while the shared read is pending');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1,
+    'the fixed tick skips the pending shared read');
+
+  h.resolveRead('active_session', { instances });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(instanceReads, 1, 'startup and activity consumers publish one snapshot');
+  assert.equal(h.reads.filter((read) => read.item === 'chat_status').length, 1,
+    'startup gate opens when the shared active read settles');
 });
 
 test('manual first cycle waits for staged detail reads before scheduling next poll', async () => {
@@ -618,13 +1074,368 @@ test('manual first cycle waits for staged detail reads before scheduling next po
   assert.deepEqual(h.reads.map((read) => read.item), [
     'active_session', 'configured', 'chats', 'chat_status', 'question'
   ]);
-  assert.equal(h.runTimerWithDelay(10000), false, 'first cycle remains pending on detail reads');
+  h.advanceTime(10000);
+  h.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.reads.slice(5).map((read) => read.item), ['active_session'],
+    'independent activity refresh is not blocked by pending detail reads');
+  assert.equal(h.reads.filter((read) => read.item === 'configured').length, 1,
+    'next full poll remains pending on detail reads');
   h.resolveRead('chat_status', { instances: [] });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.runTimerWithDelay(10000), false, 'all staged detail reads must settle');
+  assert.equal(h.reads.filter((read) => read.item === 'configured').length, 1,
+    'all staged detail reads must settle');
   h.resolveRead('question', { instances: [] });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.runTimerWithDelay(10000), true, 'next cycle starts at configured cadence after details');
+  assert.equal(h.reads.filter((read) => read.item === 'configured').length, 1,
+    'poll timer is armed after details settle');
+  h.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'configured').length, 2,
+    'next full cycle starts at configured cadence after details');
+});
+
+test('manual activity refresh dispatches at ten seconds while details are slow', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [] }
+    },
+    deferReads: ['chat_status', 'question']
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1);
+
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true, 'activity timer is due at ten seconds');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'activity read dispatched before the detail cycle can finish');
+  assert.equal(h.reads.filter((read) => read.item === 'chat_status').length, 1,
+    'injected twelve-second detail remains outstanding');
+
+  h.advanceTime(2000);
+  h.resolveRead('chat_status', { instances: [] });
+  h.resolveRead('question', { instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'slow details do not add or duplicate activity work');
+});
+
+test('explicit manual refresh does not postpone the scheduled activity tick', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [] },
+      chat_status: { instances: [] },
+      question: { instances: [] }
+    }
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 1);
+  h.takeSent();
+
+  h.advanceTime(5000);
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  h.advanceTime(5000);
+  assert.equal(h.runTimerWithDelay(10000), true,
+    'the original ten-second activity tick is still due');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 3,
+    'the periodic tick starts on its original schedule after an explicit refresh');
+});
+
+test('rapid cadence change keeps the new activity plan with an outstanding read', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [] },
+      chat_status: { instances: [] },
+      question: { instances: [] }
+    }
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.takeSent();
+
+  let releaseRead;
+  const pendingRead = new Promise((resolve) => { releaseRead = resolve; });
+  h.setSource('active_session', pendingRead);
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2);
+
+  h.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 30 })) });
+  h.advanceTime(30000);
+  assert.equal(h.runTimerWithDelay(30000), true, 'new cadence tick remains scheduled');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'the new tick skips the outstanding shared read');
+
+  releaseRead({ instances: [session('ses_rapid_plan', 'Rapid plan')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_rapid_plan'));
+  h.setSource('active_session', { instances: [] });
+  h.advanceTime(30000);
+  assert.equal(h.runTimerWithDelay(30000), true,
+    'stale generation cleanup cannot tear down the new activity timer');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 3,
+    'the new activity owner still starts the next periodic read');
+});
+
+test('manual activity refresh uses the fallback SDK subscription and stays single-flight', async () => {
+  const h = harness({ noReadSource: true, storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) } });
+  function lastSubscription(item) {
+    const matches = h.subscriptions.filter((entry) => entry.item === item);
+    assert.ok(matches.length, `no subscription for ${item}`);
+    return matches[matches.length - 1];
+  }
+
+  lastSubscription('active_session').onData({ instances: [] });
+  lastSubscription('configured').onData({ instances: [] });
+  lastSubscription('chats').onData({ instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(h.subscriptions.some((entry) => entry.item === 'chat_status'));
+
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true, 'fallback activity timer is due at ten seconds');
+  const pendingActive = lastSubscription('active_session');
+  assert.equal(pendingActive.maxStalenessMs, 0);
+  const pendingCount = h.subscriptions.filter((entry) => entry.item === 'active_session').length;
+
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true, 'next fixed tick remains scheduled');
+  assert.equal(h.subscriptions.filter((entry) => entry.item === 'active_session').length,
+    pendingCount, 'the fixed tick skips the outstanding fallback read');
+  pendingActive.onData({ instances: [session('ses_fallback_activity', 'Fallback activity')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_fallback_activity'));
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true, 'fixed cadence starts a new read after settling');
+  assert.notEqual(lastSubscription('active_session'), pendingActive);
+});
+
+test('cadence change cancels obsolete fallback subscriptions', async () => {
+  const h = harness({
+    noReadSource: true,
+    deferStartup: true,
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) }
+  });
+  const oldActive = h.subscriptions.find((entry) => entry.item === 'active_session');
+  assert.ok(oldActive);
+  h.takeSent();
+
+  h.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 30 })) });
+  assert.equal(h.subscriptions.includes(oldActive), false,
+    'the superseded one-shot subscription is unsubscribed');
+  assert.equal(h.subscriptions.filter((entry) => entry.item === 'active_session').length, 1,
+    'the new generation starts one replacement read');
+
+  oldActive.onData({ instances: [session('ses_canceled', 'Canceled read')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_canceled'), false,
+    'a cancelled temporary subscription cannot publish its late data');
+});
+
+test('cadence change preserves a fallback detail read sharing a poll subscription', async () => {
+  const h = harness({
+    noReadSource: true,
+    deferStartup: true,
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) }
+  });
+  function lastSubscription(item) {
+    const matches = h.subscriptions.filter((entry) => entry.item === item);
+    assert.ok(matches.length, `no subscription for ${item}`);
+    return matches[matches.length - 1];
+  }
+
+  lastSubscription('active_session').onData({ instances: [] });
+  lastSubscription('configured').onData({ instances: [] });
+  lastSubscription('chats').onData({ instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  lastSubscription('chat_status').onData({
+    instances: [chatStatusRow('ses_question_detail', 'Question detail', {
+      reason: 'Question',
+      questionCount: 1
+    })]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const pendingQuestion = lastSubscription('question');
+  h.watch({ detail_req: 1, session_id: 'ses_question_detail' });
+  assert.ok(h.subscriptions.includes(pendingQuestion), 'detail joins the poll read');
+
+  h.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 30 })) });
+  assert.ok(h.subscriptions.includes(pendingQuestion),
+    'cadence reset preserves the direct detail consumer');
+  h.takeSent();
+  pendingQuestion.onData({
+    instances: [question('ses_question_detail', 'frm_1', [{
+      key: 'choice', type: 'string', title: 'Choose',
+      options: [{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }]
+    }])]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const messages = h.takeSent();
+  const begin = messages.find((message) => message.detail_kind === 2);
+  assert.ok(begin, 'detail still receives the shared fallback read after the cadence change');
+  assert.deepEqual(
+    messages.filter((message) => message.choice_label).map((message) => message.choice_label),
+    ['Yes', 'No']
+  );
+});
+
+test('ready loss retires a pinned fallback detail read and ignores its late result', async () => {
+  const h = harness({
+    noReadSource: true,
+    deferStartup: true,
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) }
+  });
+  function lastSubscription(item) {
+    const matches = h.subscriptions.filter((entry) => entry.item === item);
+    assert.ok(matches.length, `no subscription for ${item}`);
+    return matches[matches.length - 1];
+  }
+
+  lastSubscription('active_session').onData({ instances: [] });
+  lastSubscription('configured').onData({ instances: [] });
+  lastSubscription('chats').onData({ instances: [] });
+  await new Promise((resolve) => setImmediate(resolve));
+  lastSubscription('chat_status').onData({
+    instances: [chatStatusRow('ses_ready_detail', 'Ready detail', {
+      reason: 'Question',
+      questionCount: 1
+    })]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const pendingQuestion = lastSubscription('question');
+  h.watch({ detail_req: 1, session_id: 'ses_ready_detail' });
+  assert.ok(h.subscriptions.includes(pendingQuestion));
+
+  h.setInstalled(false);
+  h.handlers.ready({});
+  h.setInstalled(true);
+  h.handlers.ready({});
+  assert.equal(h.subscriptions.includes(pendingQuestion), false,
+    'runtime stop retires the pinned fallback detail read');
+  h.takeSent();
+
+  pendingQuestion.onData({
+    instances: [question('ses_ready_detail', 'frm_old', [{
+      key: 'choice', type: 'string', title: 'Old choice',
+      options: [{ value: 'old', label: 'Old yes' }, { value: 'no', label: 'Old no' }]
+    }])]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  const messages = h.takeSent();
+  assert.equal(messages.some((message) => message.detail_kind !== undefined), false,
+    'stopped-runtime detail callbacks cannot publish old text or errors');
+  assert.equal(messages.some((message) => message.choice_label === 'Old yes'), false);
+});
+
+test('manual activity refresh keeps one outstanding native read and recovers after settling', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [] }
+    },
+    deferReads: ['chat_status', 'question']
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.takeSent();
+
+  let releaseRead;
+  const pendingRead = new Promise((resolve) => { releaseRead = resolve; });
+  h.setSource('active_session', pendingRead);
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2);
+
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true,
+    'fixed tick remains scheduled while the serialized host read is outstanding');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'the fixed tick skips instead of queueing another activity read');
+  h.watch({ req: 1 });
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 2,
+    'explicit refresh reuses the outstanding activity read');
+  releaseRead({ instances: [session('ses_activity_late', 'Late activity')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_activity_late'));
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true, 'fixed cadence starts the next read after settling');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.reads.filter((read) => read.item === 'active_session').length, 3,
+    'stale generation cleanup cannot tear down the new activity owner');
+});
+
+test('invalid activity snapshot keeps the last running session', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [session('ses_keep_activity', 'Keep activity')] },
+      chat_status: { instances: [] },
+      question: { instances: [] }
+    },
+    deferReads: ['chat_status', 'question']
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_keep_activity'));
+  h.setSource('active_session', Promise.resolve({ unexpected: true }));
+
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  const kept = listRows(h.takeSent()).find((row) => row.session_id === 'ses_keep_activity');
+  assert.ok(kept);
+  assert.ok(kept.session_flags & 1, 'malformed snapshot is not treated as a valid empty list');
+});
+
+test('late manual activity read cannot publish after switching to subscriptions', async () => {
+  const h = harness({
+    storage: { 'ocstatus.settings.v1': JSON.stringify({ poll_rate: 10 }) },
+    sources: {
+      configured: { instances: [] },
+      chats: { instances: [] },
+      active_session: { instances: [] }
+    },
+    deferReads: ['chat_status', 'question']
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  let releaseRead;
+  const pendingRead = new Promise((resolve) => { releaseRead = resolve; });
+  h.setSource('active_session', pendingRead);
+  h.advanceTime(10000);
+  assert.equal(h.runTimerWithDelay(10000), true);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  h.handlers.webviewclosed({ response: encodeURIComponent(JSON.stringify({ poll_rate: 0 })) });
+  assert.ok(h.subscriptions.some((entry) => entry.item === 'active_session'));
+  h.takeSent();
+  releaseRead({ instances: [session('ses_late_manual', 'Late manual')] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_late_manual'), false,
+    'old manual generation cannot publish after the mode change');
 });
 
 test('stopped manual startup ignores late detail read results', async () => {
@@ -1783,6 +2594,23 @@ test('a retired plugin source resubscribes after a delay', () => {
   assert.ok(h.subscriptions.some((entry) => entry.item === 'replies'), 'subscriptions restored');
 });
 
+test('healthy unrelated source data does not cancel a retired source reconnect', () => {
+  const h = harness();
+  const retired = h.subscriptions.filter((entry) => entry.item === 'replies').pop();
+  assert.ok(retired);
+  retired.onError({
+    code: 'UNKNOWN',
+    message: 'OpenCode was updated or removed; subscribe again'
+  });
+
+  h.fire('agent', 'chats', { instances: [chat('ses_healthy', 'Healthy chat')] });
+  h.runTimers();
+  assert.equal(h.subscriptions.includes(retired), false,
+    'healthy chats data leaves the reconnect timer armed');
+  h.runTimerWithDelay(1500);
+  assert.ok(h.subscriptions.some((entry) => entry.item === 'replies'), 'subscriptions restored');
+});
+
 test('only-action filter hides read sessions and persists', () => {
   const h = harness();
   h.fire('agent', 'chats', {
@@ -2001,6 +2829,65 @@ test('legacy UUID is the fallback when the bundled plugin is absent', () => {
 test('a bundled plugin with the wrong source list is not used', () => {
   const h = harness({ plugins: [bundledPlugin(['agent/chats'])] });
   assert.equal(h.subscriptions.length, 0);
+  const end = h.takeSent().find((message) => message.list_end);
+  assert.ok(end);
+  assert.equal(end.status_text, 'No OC plugin');
+});
+
+test('ready restarts scheduling when the plugin UUID changes and keeps same-UUID ready idempotent', async () => {
+  const h = harness({ deferReady: true, deferStartup: true, deferReads: ['active_session'] });
+  h.watch({ req: 2 });
+  const initialReads = h.reads.filter((request) => request.item === 'active_session');
+  assert.equal(initialReads.length, 1);
+  assert.equal(initialReads[0].plugin, OPENCODE_UUID);
+  h.takeSent();
+
+  h.setPlugins([bundledPlugin()]);
+  h.handlers.ready({});
+  const changedReads = h.reads.filter((request) => request.item === 'active_session');
+  assert.equal(changedReads.length, 2, 'new UUID gets its own physical read');
+  assert.equal(changedReads[1].plugin, BUNDLED_OPENCODE_UUID);
+  assert.ok(h.subscriptions.length > 0);
+  assert.ok(h.subscriptions.every((entry) => entry.plugin === BUNDLED_OPENCODE_UUID));
+
+  const readCount = h.reads.length;
+  const subscriptionKeys = h.subscriptions.map((entry) => entry.plugin + '/' + entry.item);
+  h.handlers.ready({});
+  assert.equal(h.reads.length, readCount, 'same-UUID ready does not start another read');
+  assert.deepEqual(
+    h.subscriptions.map((entry) => entry.plugin + '/' + entry.item),
+    subscriptionKeys,
+    'same-UUID ready does not resubscribe'
+  );
+
+  h.takeSent();
+  h.resolveRead('active_session', {
+    instances: [session('ses_legacy_late', 'Legacy late')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  assert.equal(listRows(h.takeSent()).some((row) => row.session_id === 'ses_legacy_late'), false,
+    'in-flight legacy read cannot satisfy the bundled runtime');
+
+  h.resolveRead('active_session', {
+    instances: [session('ses_bundled_live', 'Bundled live')]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.watch({ req: 2 });
+  assert.ok(listRows(h.takeSent()).some((row) => row.session_id === 'ses_bundled_live'));
+});
+
+test('ready does not fall back when the bundled plugin becomes stale', () => {
+  const h = harness({ deferReady: true, deferStartup: true, deferReads: ['active_session'] });
+  h.watch({ req: 2 });
+  const readCount = h.reads.length;
+  assert.ok(h.reads.every((request) => request.plugin === OPENCODE_UUID));
+  h.takeSent();
+
+  h.setPlugins([bundledPlugin(['agent/chats'])]);
+  h.handlers.ready({});
+  assert.equal(h.subscriptions.length, 0, 'stale bundled plugin stops the runtime');
+  assert.equal(h.reads.length, readCount, 'no legacy fallback read starts');
   const end = h.takeSent().find((message) => message.list_end);
   assert.ok(end);
   assert.equal(end.status_text, 'No OC plugin');
@@ -2448,4 +3335,708 @@ test('dropped and superseded packed snapshots never retry or mix queued rows', (
   assert.equal(h.pendingAcks.length, 1);
   h.ackNext({ error: 'dropped' });
   assert.equal(h.pendingAcks.length, 0, 'failed frame clears remaining queued snapshot');
+});
+
+test('legacy list keeps one begin through three-second hellos and 150 ms acknowledgements', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const chats = Array.from({ length: 20 }, (_, i) =>
+    chat(`ses_legacy_${String(i).padStart(2, '0')}`, `Legacy session ${i}`));
+  h.fire('agent', 'chats', { instances: chats });
+  let delivered = h.takeSent();
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].list_begin, 1);
+  assert.equal(delivered[0].count, 20);
+
+  let elapsed = 0;
+  let hellos = 0;
+  while (h.pendingAcks.length) {
+    elapsed += 150;
+    h.ackNext();
+    delivered = delivered.concat(h.takeSent());
+    if (elapsed % 3000 === 0) {
+      h.watch({ req: 2 });
+      hellos++;
+      assert.deepEqual(h.takeSent(), [], 'hello during transfer adds no frames');
+    }
+  }
+
+  assert.ok(hellos >= 1, 'a hello landed while the transfer was still in progress');
+  assert.equal(delivered.length, 22, 'begin, twenty rows, and end exactly once');
+  assert.equal(delivered.filter((message) => message.list_begin).length, 1);
+  assert.equal(delivered.filter((message) => message.list_end).length, 1);
+  assert.equal(delivered[0].list_begin, 1);
+  delivered.slice(1, 21).forEach((row, index) => {
+    assert.equal(row.index, index);
+    assert.equal(row.session_id, `ses_legacy_${String(index).padStart(2, '0')}`);
+  });
+  assert.equal(delivered[21].list_end, 1);
+});
+
+test('packed fixture ignores a hello while its snapshot is still in flight', () => {
+  const h = harness({ plugins: [bundledPlugin()], deferStartup: true, deferAcks: true });
+  const names = Array.from({ length: 20 }, (_, i) => `Packed ${i} ${'z'.repeat(40)}`);
+  h.fire('agent', 'chats', {
+    instances: names.map((name, i) => chat(`ses_packed_${i}`, name))
+  });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  const first = h.takeSent();
+  assert.equal(first.length, 1);
+  assert.ok(first[0].list_snapshot > 0);
+  const snapshot = first[0].list_snapshot;
+
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  assert.deepEqual(h.takeSent(), [], 'hello does not restart an unfinished snapshot');
+
+  let frames = first;
+  while (h.pendingAcks.length) {
+    h.ackNext();
+    frames = frames.concat(h.takeSent());
+  }
+  assert.ok(frames.length > 1, 'the fixture spans multiple packed frames');
+  assert.equal(frames.length, first[0].list_frames);
+  assert.ok(frames.every((frame) => frame.list_snapshot === snapshot));
+  assert.deepEqual(frames.map((frame) => frame.list_sequence),
+    frames.map((_, index) => index));
+  assert.equal(unpackPackedFrames(frames).length, 20);
+});
+
+test('packed send failure starts one fresh snapshot at sequence zero', () => {
+  const h = harness({ plugins: [bundledPlugin()], deferAcks: true });
+  const names = Array.from({ length: 20 }, (_, i) => `Packed retry ${i} ${'q'.repeat(40)}`);
+  h.fire('agent', 'chats', {
+    instances: names.map((name, i) => chat(`ses_packed_retry_${i}`, name))
+  });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  const first = h.takeSent();
+  assert.equal(first.length, 1);
+  assert.equal(first[0].list_sequence, 0);
+  const firstSnapshot = first[0].list_snapshot;
+  assert.ok(firstSnapshot > 0);
+
+  h.ackNext(new Error('lost packed acknowledgement'));
+  assert.deepEqual(h.takeSent(), [], 'the failed frame is not resent in place');
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  assert.deepEqual(h.takeSent(), [], 'hello waits for the armed full retry');
+
+  assert.equal(h.runTimerWithDelay(250), true);
+  let frames = h.takeSent();
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].list_sequence, 0, 'the retry restarts at the first frame');
+  assert.notEqual(frames[0].list_snapshot, firstSnapshot, 'the retry uses a fresh identity');
+  while (h.pendingAcks.length) {
+    h.ackNext();
+    frames = frames.concat(h.takeSent());
+  }
+  const snapshot = frames[0].list_snapshot;
+  assert.ok(frames.every((frame) => frame.list_snapshot === snapshot));
+  assert.deepEqual(frames.map((frame) => frame.list_sequence),
+    frames.map((_, index) => index));
+  assert.equal(unpackPackedFrames(frames).length, 20);
+});
+
+test('first capability hello upgrades an in-flight legacy list once', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const chats = Array.from({ length: 20 }, (_, i) =>
+    chat(`ses_upgrade_${i}`, `Upgrade session ${i}`));
+  h.fire('agent', 'chats', { instances: chats });
+  const legacy = h.takeSent();
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].list_begin, 1);
+
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  assert.deepEqual(h.takeSent(), [], 'the upgrade waits for the in-flight legacy frame');
+  h.ackNext();
+  let frames = h.takeSent();
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0].list_snapshot > 0);
+  assert.equal(frames[0].list_sequence, 0);
+  const snapshot = frames[0].list_snapshot;
+
+  h.watch({ req: 1, list_v2: 1, inbox_size: 512 });
+  assert.deepEqual(h.takeSent(), [], 'repeat hellos do not restart the upgrade');
+  while (h.pendingAcks.length) {
+    h.ackNext();
+    frames = frames.concat(h.takeSent());
+  }
+  assert.ok(frames.every((frame) => frame.list_snapshot === snapshot));
+  assert.deepEqual(frames.map((frame) => frame.list_sequence),
+    frames.map((_, index) => index));
+  assert.equal(unpackPackedFrames(frames).length, 20);
+});
+
+test('legacy send failure drops the remainder and retries one fresh complete list', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const chats = Array.from({ length: 4 }, (_, i) =>
+    chat(`ses_retry_${i}`, `Retry session ${i}`));
+  h.fire('agent', 'chats', { instances: chats });
+  const initial = h.takeSent();
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].list_begin, 1);
+
+  h.watch({ req: 2 });
+  assert.deepEqual(h.takeSent(), [], 'hello during transfer adds no frames');
+
+  h.ackNext(new Error('lost acknowledgement'));
+  assert.equal(h.pendingAcks.length, 0);
+  assert.deepEqual(h.takeSent(), [], 'failed snapshot remainder is discarded');
+
+  h.watch({ req: 2 });
+  assert.deepEqual(h.takeSent(), [], 'hello waits for the armed full retry');
+
+  assert.equal(h.runTimerWithDelay(250), true);
+  let retried = h.takeSent();
+  assert.equal(retried.length, 1);
+  assert.equal(retried[0].list_begin, 1, 'retry starts at the beginning');
+  assert.equal(retried[0].count, 4);
+  while (h.pendingAcks.length) {
+    h.ackNext();
+    retried = retried.concat(h.takeSent());
+  }
+  assert.equal(retried.length, 6, 'the retry is one complete list');
+  assert.equal(retried.filter((message) => message.list_begin).length, 1);
+  assert.equal(retried.filter((message) => message.list_end).length, 1);
+  assert.deepEqual(retried.filter((message) => message.index !== undefined)
+    .map((row) => row.index), [0, 1, 2, 3]);
+});
+
+test('detail_close drops only the closed session detail frames still queued', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_close', 'Project', 'msg_close', 'x'.repeat(1600));
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ detail_req: 1, session_id: 'ses_close' });
+  const header = h.takeSent();
+  assert.equal(header.length, 1);
+  assert.equal(header[0].detail_kind, 1);
+  assert.ok(header[0].reply_count > 1);
+
+  h.watch({ detail_close: 1, session_id: 'ses_close' });
+  h.ackNext();
+  assert.deepEqual(h.takeSent(), [], 'unsent chunks and end are dropped with the detail');
+
+  h.fire('opencode', 'reply', { instances: [value] });
+  const late = h.takeSent();
+  assert.equal(late.some((message) => message.detail_kind !== undefined ||
+    message.reply_chunk !== undefined || message.reply_end !== undefined), false,
+    'a late source update cannot repopulate the closed detail');
+});
+
+test('failed reply chunk is not retried and repeats no source action', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_chunk', 'Project', 'msg_chunk', 'y'.repeat(1200));
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ detail_req: 1, session_id: 'ses_chunk' });
+  const header = h.takeSent();
+  assert.equal(header.length, 1);
+  assert.equal(header[0].detail_kind, 1);
+  assert.ok(header[0].reply_count >= 3);
+
+  h.ackNext();
+  const firstChunk = h.takeSent();
+  assert.equal(firstChunk.length, 1);
+  assert.equal(firstChunk[0].reply_index, 0);
+  const readsBefore = h.reads.length;
+  const actionsBefore = h.actions.length;
+
+  h.ackNext(new Error('chunk rejected'));
+  assert.equal(h.actions.length, actionsBefore, 'no underlying action is repeated');
+  assert.equal(h.reads.length, readsBefore, 'no source read is repeated');
+  const failed = h.takeSent();
+  assert.equal(failed.some((message) => message.reply_chunk !== undefined ||
+    message.reply_end !== undefined || message.detail_kind === 1), false,
+    'the failed group tail is not sent');
+  assert.ok(failed.some((message) => message.detail_kind === 3 &&
+    message.session_id === 'ses_chunk'), 'a scoped failure notice clears Loading');
+
+  assert.equal(h.runTimerWithDelay(250), true);
+  assert.deepEqual(h.takeSent(), [], 'no retried chunk follows the failure notice');
+});
+
+test('old and fresh same-session reply groups cannot mix after a failed header', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const oldReply = replyRow('ses_mix', 'Project', 'msg_old', 'Old body');
+  const freshReply = replyRow('ses_mix', 'Project', 'msg_new', 'New body');
+  h.fire('opencode', 'replies', { instances: [oldReply] });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ detail_req: 1, session_id: 'ses_mix' });
+  const oldHeader = h.takeSent();
+  assert.equal(oldHeader.length, 1);
+  assert.equal(oldHeader[0].detail_kind, 1);
+  assert.equal(oldHeader[0].detail_message_id, 'msg_old');
+  assert.equal(oldHeader[0].reply_count, 1);
+
+  // The fresh reply queues behind the old header while the old transfer is still open.
+  h.fire('opencode', 'replies', { instances: [freshReply] });
+  assert.deepEqual(h.takeSent(), []);
+
+  h.ackNext();
+  const oldChunk = h.takeSent();
+  assert.equal(oldChunk.length, 1);
+  assert.equal(oldChunk[0].reply_index, 0);
+  h.ackNext(new Error('old chunk lost'));
+  assert.deepEqual(h.takeSent(), [], 'fresh group does not receive an old failure notice');
+
+  assert.equal(h.runTimerWithDelay(250), true);
+  const freshHeader = h.takeSent();
+  assert.equal(freshHeader.length, 1);
+  assert.equal(freshHeader[0].detail_kind, 1);
+  assert.equal(freshHeader[0].detail_message_id, 'msg_new');
+
+  h.ackNext(new Error('fresh header lost'));
+  const after = h.takeSent();
+  assert.equal(after.some((message) => message.reply_chunk !== undefined ||
+    message.reply_end !== undefined), false, 'fresh group tail is dropped with its header');
+  assert.ok(after.some((message) => message.detail_kind === 3 &&
+    message.session_id === 'ses_mix'), 'a scoped notice replaces the stranded header');
+});
+
+test('synchronous reply header failure discards the half-enqueued group', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_sync_header', 'Project', 'msg_sync', 'Sync failure body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  const original = h.Pebble.sendAppMessage;
+  let first = true;
+  h.Pebble.sendAppMessage = function (message, success, failure) {
+    original(message, success, failure);
+    if (first) {
+      first = false;
+      h.Pebble.sendAppMessage = original;
+      h.ackNext(new Error('synchronous header failure'));
+    }
+  };
+
+  h.watch({ detail_req: 1, session_id: 'ses_sync_header' });
+  const sent = h.takeSent();
+  assert.equal(sent[0].detail_kind, 1);
+  assert.equal(sent.some((message) => message.reply_chunk !== undefined ||
+    message.reply_end !== undefined), false, 'no chunk or end follows the failed header');
+  assert.ok(sent.some((message) => message.detail_kind === 3 &&
+    message.session_id === 'ses_sync_header'), 'the group failure is visible');
+});
+
+test('failed reply end sends one scoped notice and clears reply dedupe', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_tail', 'Project', 'msg_tail', 'Tail body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ detail_req: 1, session_id: 'ses_tail' });
+  h.takeSent();
+  h.ackNext();
+  h.takeSent();
+  h.ackNext();
+  const end = h.takeSent();
+  assert.equal(end.length, 1);
+  assert.equal(end[0].reply_end, 1);
+
+  h.ackNext(new Error('end lost'));
+  const failed = h.takeSent();
+  assert.equal(failed.some((message) => message.reply_end !== undefined), false,
+    'the failed end is not resent');
+  assert.ok(failed.some((message) => message.detail_kind === 3 &&
+    message.session_id === 'ses_tail'), 'Loading is replaced with a scoped notice');
+
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  const resent = h.takeSent();
+  assert.ok(resent.some((message) => message.detail_kind === 1 &&
+    message.detail_message_id === 'msg_tail'), 'cleared dedupe allows the same reply again');
+});
+
+test('reply queue eviction drops the whole group instead of leaving a tail', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_evict', 'Project', 'msg_evict', 'z'.repeat(1200));
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ detail_req: 1, session_id: 'ses_evict' });
+  const header = h.takeSent();
+  assert.equal(header.length, 1);
+  assert.ok(header[0].reply_count >= 3);
+
+  // Force the bounded queue to evict the reply chunks and end while the header is in flight.
+  for (let token = 1; token <= 130; token++) h.watch({ open_reply: token });
+
+  h.ackNext();
+  const after = h.takeSent();
+  assert.equal(after.some((message) => message.reply_chunk !== undefined ||
+    message.reply_end !== undefined), false, 'evicted reply frames never send a tail');
+});
+
+test('detail_close cleans reply metadata without touching a reopened group', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_reopen', 'Project', 'msg_reopen', 'Reopened body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  h.watch({ detail_req: 1, session_id: 'ses_reopen' });
+  const oldHeader = h.takeSent();
+  assert.equal(oldHeader.length, 1);
+  assert.equal(oldHeader[0].detail_kind, 1);
+
+  h.watch({ detail_close: 1, session_id: 'ses_reopen' });
+  h.watch({ detail_req: 1, session_id: 'ses_reopen' });
+  assert.deepEqual(h.takeSent(), [], 'the reopened group waits behind the old in-flight header');
+
+  h.ackNext(new Error('closed header failed late'));
+  assert.equal(h.runTimerWithDelay(250), true);
+  const reopened = h.takeSent();
+  assert.ok(reopened.some((message) => message.detail_kind === 1),
+    'the reopened header is not cancelled by the closed group failure');
+  while (h.pendingAcks.length) {
+    h.ackNext();
+    reopened.push(...h.takeSent());
+  }
+  assert.ok(reopened.some((message) => message.reply_chunk === 'Reopened body'));
+  assert.ok(reopened.some((message) => message.reply_end === 1));
+  assert.equal(reopened.some((message) => message.detail_kind === 3), false,
+    'a closed group failure sends no notice');
+});
+
+function parkReplyFailureWithFullQueue(h, sessionId, messageId, actionReceipt) {
+  const value = replyRow(sessionId, 'Project', messageId, 'Tail body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: sessionId });
+  h.takeSent();
+  h.ackNext();
+  h.takeSent();
+  h.ackNext();
+  const end = h.takeSent();
+  assert.equal(end.length, 1);
+  assert.equal(end[0].reply_end, 1);
+
+  const tokens = actionReceipt ? 119 : 120;
+  for (let token = 1; token <= tokens; token++) h.watch({ open_reply: token });
+  if (actionReceipt) {
+    h.watch({ answer_req: 1, session_id: sessionId, choice_index: 0 });
+  }
+  h.ackNext(new Error('end lost with a full queue'));
+  assert.deepEqual(h.takeSent(), [], 'no notice while the queue is full');
+  return value;
+}
+
+test('full reply queue parks one failure notice and sends it at the next slot', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  parkReplyFailureWithFullQueue(h, 'ses_parked', 'msg_parked');
+
+  assert.equal(h.runTimerWithDelay(250), true);
+  const first = h.takeSent();
+  assert.equal(first.some((message) => message.detail_kind === 3), false,
+    'the parked notice waits instead of evicting a queued message');
+  h.ackAll();
+  const rest = h.takeSent();
+  assert.ok(rest.some((message) => message.detail_kind === 3 &&
+    message.session_id === 'ses_parked'), 'the parked notice sends once a slot frees');
+});
+
+test('parked reply notice never evicts a queued action receipt', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  parkReplyFailureWithFullQueue(h, 'ses_parked_action', 'msg_parked_action', true);
+
+  assert.equal(h.runTimerWithDelay(250), true);
+  h.ackAll();
+  const sent = h.takeSent();
+  assert.ok(sent.some((message) => message.result_ok !== undefined &&
+    message.session_id === 'ses_parked_action'), 'the action receipt survives');
+  assert.ok(sent.some((message) => message.detail_kind === 3 &&
+    message.session_id === 'ses_parked_action'), 'the parked notice still sends');
+});
+
+test('detail_close cancels a parked reply failure notice', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  parkReplyFailureWithFullQueue(h, 'ses_parked_close', 'msg_parked_close');
+
+  h.watch({ detail_close: 1, session_id: 'ses_parked_close' });
+  assert.equal(h.runTimerWithDelay(250), true);
+  h.ackAll();
+  const sent = h.takeSent();
+  assert.equal(sent.some((message) => message.detail_kind === 3), false,
+    'closing the detail cancels the parked notice');
+});
+
+test('a newer same-session reply cancels a parked failure notice', () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  parkReplyFailureWithFullQueue(h, 'ses_parked_new', 'msg_parked_new');
+
+  const newer = replyRow('ses_parked_new', 'Project', 'msg_newer', 'Newer body');
+  h.fire('opencode', 'replies', { instances: [newer] });
+  h.ackAll();
+  const sent = h.takeSent();
+  assert.equal(sent.some((message) => message.detail_kind === 3), false,
+    'the newer group owns the display instead of an old failure notice');
+  assert.ok(sent.some((message) => message.detail_kind === 1 &&
+    message.detail_message_id === 'msg_newer'));
+  assert.ok(sent.some((message) => message.reply_chunk === 'Newer body'));
+  assert.ok(sent.some((message) => message.reply_end === 1));
+});
+
+test('stale question result does not survive close and reopen', async () => {
+  const h = harness();
+  h.fire('opencode', 'question', {
+    instances: [question('ses_stale_q', 'frm_stale', [{
+      key: 'choice', type: 'string', title: 'Choose',
+      options: [{ value: 'yes', label: 'Yes' }]
+    }])]
+  });
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: 'ses_stale_q' });
+  h.takeSent();
+
+  let release;
+  h.Pebble.invokeAction = function (request) {
+    h.actions.push(request);
+    return new Promise((resolve) => { release = resolve; });
+  };
+
+  h.watch({ answer_req: 1, session_id: 'ses_stale_q', choice_index: 0 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.actions.length, 1);
+  h.watch({ detail_close: 1, session_id: 'ses_stale_q' });
+  h.watch({ detail_req: 1, session_id: 'ses_stale_q' });
+  h.takeSent();
+
+  release({ text: 'Old answer accepted.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const sent = h.takeSent();
+  assert.equal(sent.some((message) => message.result_ok !== undefined), false,
+    'the old answer receipt is not shown in the reopened detail');
+  assert.equal(h.actions.length, 1, 'the answer action is not retried');
+});
+
+test('stale prompt result does not survive close and reopen', async () => {
+  const h = harness();
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_stale_send', 'Project', 'msg_stale_send', 'Body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: 'ses_stale_send' });
+  h.takeSent();
+
+  let release;
+  h.Pebble.invokeAction = function (request) {
+    h.actions.push(request);
+    return new Promise((resolve) => { release = resolve; });
+  };
+
+  h.watch({
+    send_prompt_begin: 1,
+    session_id: 'ses_stale_send',
+    send_delivery: 0,
+    send_prompt_count: 1
+  });
+  h.watch({ send_prompt_index: 0, send_prompt_chunk: 'Old prompt' });
+  h.watch({ send_prompt_end: 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.actions.length, 1);
+  h.watch({ detail_close: 1, session_id: 'ses_stale_send' });
+  h.watch({ detail_req: 1, session_id: 'ses_stale_send' });
+  h.ackAll();
+  h.takeSent();
+
+  release({ text: 'Old prompt sent.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const sent = h.takeSent();
+  assert.equal(sent.some((message) => message.send_ok !== undefined), false,
+    'the old prompt receipt is not shown in the reopened detail');
+  assert.equal(h.actions.length, 1, 'the prompt action is not retried');
+});
+
+test('live prompt result still reaches the open detail', async () => {
+  const h = harness();
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_live_send', 'Project', 'msg_live_send', 'Body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: 'ses_live_send' });
+  h.takeSent();
+
+  h.watch({
+    send_prompt_begin: 1,
+    session_id: 'ses_live_send',
+    send_delivery: 1,
+    send_prompt_count: 1
+  });
+  h.watch({ send_prompt_index: 0, send_prompt_chunk: 'Live prompt' });
+  h.watch({ send_prompt_end: 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  const sent = h.takeSent();
+  assert.ok(sent.some((message) => message.send_ok === 1 &&
+    message.session_id === 'ses_live_send'), 'live prompt receipt is preserved');
+});
+
+test('queued scoped receipt is dropped by close and reopen before its send slot', async () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  const value = replyRow('ses_queued_receipt', 'Project', 'msg_queued', 'Queued body');
+  h.fire('opencode', 'replies', { instances: [value] });
+  h.ackAll();
+  h.takeSent();
+
+  const chats = Array.from({ length: 20 }, (_, i) =>
+    chat(`ses_queued_list_${i}`, `Queued list ${i}`));
+  h.fire('agent', 'chats', { instances: chats });
+  const first = h.takeSent();
+  assert.equal(first.length, 1);
+  assert.equal(first[0].list_begin, 1);
+
+  h.watch({ detail_req: 1, session_id: 'ses_queued_receipt' });
+  h.takeSent();
+  let release;
+  h.Pebble.invokeAction = function (request) {
+    h.actions.push(request);
+    return new Promise((resolve) => { release = resolve; });
+  };
+
+  h.watch({
+    send_prompt_begin: 1,
+    session_id: 'ses_queued_receipt',
+    send_delivery: 0,
+    send_prompt_count: 1
+  });
+  h.watch({ send_prompt_index: 0, send_prompt_chunk: 'Old queued prompt' });
+  h.watch({ send_prompt_end: 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.actions.length, 1);
+  release({ text: 'Old queued prompt sent.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.takeSent(), [], 'the receipt is queued behind the in-flight list');
+
+  h.watch({ detail_close: 1, session_id: 'ses_queued_receipt' });
+  h.watch({ detail_req: 1, session_id: 'ses_queued_receipt' });
+  h.ackAll();
+  let sent = h.takeSent();
+  assert.equal(sent.some((message) => message.send_ok !== undefined), false,
+    'the stale queued receipt never reaches the reopened detail');
+
+  h.watch({
+    send_prompt_begin: 1,
+    session_id: 'ses_queued_receipt',
+    send_delivery: 0,
+    send_prompt_count: 1
+  });
+  h.watch({ send_prompt_index: 0, send_prompt_chunk: 'Fresh queued prompt' });
+  h.watch({ send_prompt_end: 1 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.actions.length, 2);
+  release({ text: 'Fresh queued prompt sent.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.ackAll();
+  sent = h.takeSent();
+  assert.ok(sent.some((message) => message.send_ok === 1 &&
+    message.session_id === 'ses_queued_receipt'), 'the live scoped receipt still sends');
+});
+
+test('queued scoped question result is dropped by close and reopen before its send slot', async () => {
+  const h = harness({ deferAcks: true });
+  h.ackAll();
+  h.takeSent();
+  h.fire('opencode', 'question', {
+    instances: [question('ses_queued_q', 'frm_old', [{
+      key: 'choice', type: 'string', title: 'Choose',
+      options: [{ value: 'yes', label: 'Yes' }]
+    }])]
+  });
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: 'ses_queued_q' });
+  h.takeSent();
+  h.ackAll();
+  h.takeSent();
+
+  const chats = Array.from({ length: 20 }, (_, i) =>
+    chat(`ses_queued_q_list_${i}`, `Queued question list ${i}`));
+  h.fire('agent', 'chats', { instances: chats });
+  const first = h.takeSent();
+  assert.equal(first.length, 1);
+  assert.equal(first[0].list_begin, 1);
+
+  let release;
+  h.Pebble.invokeAction = function (request) {
+    h.actions.push(request);
+    return new Promise((resolve) => { release = resolve; });
+  };
+  h.watch({ answer_req: 1, session_id: 'ses_queued_q', choice_index: 0 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.actions.length, 1);
+  release({ text: 'Old queued answer.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.takeSent(), [], 'the result is queued behind the in-flight list');
+
+  h.watch({ detail_close: 1, session_id: 'ses_queued_q' });
+  h.watch({ detail_req: 1, session_id: 'ses_queued_q' });
+  h.ackAll();
+  let sent = h.takeSent();
+  assert.equal(sent.some((message) => message.result_ok !== undefined), false,
+    'the stale queued result never reaches the reopened detail');
+
+  h.fire('opencode', 'question', {
+    instances: [question('ses_queued_q', 'frm_new', [{
+      key: 'choice', type: 'string', title: 'Choose',
+      options: [{ value: 'yes', label: 'Yes' }]
+    }])]
+  });
+  h.watch({ detail_req: 1, session_id: 'ses_queued_q' });
+  h.takeSent();
+  h.watch({ answer_req: 1, session_id: 'ses_queued_q', choice_index: 0 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.actions.length, 2);
+  release({ text: 'Fresh answer.' });
+  await new Promise((resolve) => setImmediate(resolve));
+  h.ackAll();
+  sent = h.takeSent();
+  assert.ok(sent.some((message) => message.result_ok === 1 &&
+    message.session_id === 'ses_queued_q'), 'the live scoped result still sends');
 });

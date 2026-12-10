@@ -24,6 +24,7 @@ var REPLY_MIN_PAYLOAD_BYTES = 1;
 var MAX_REPLY_SESSION_ID_BYTES = 63;
 var MAX_REPLY_MESSAGE_ID_BYTES = 95;
 var POLL_FULL_RESYNC_MS = 5 * 60 * 1000;
+var MAX_SEND_QUEUE = 120;
 var KNOWN_LIMIT = 40;
 var KNOWN_MAX_AGE_SEC = 12 * 60 * 60;
 var SOURCE_READ_TIMEOUT_MS = 25000;
@@ -86,12 +87,19 @@ var state = {
   subscriptionGeneration: 0,
   activeSubscriptionGeneration: -1,
   activeSubscriptionValidUntil: null,
+  activeSubscriptionRevision: 0,
   startupActiveGeneration: -1,
   startupActiveValidUntil: null,
   startupActiveSettler: null,
   launchActiveStarted: false,
+  runtimeStarted: false,
+  runtimeEpoch: 0,
+  schedulingApplied: false,
   cancelSubscriptionStartup: null,
   cancelPollStartup: null,
+  activeRead: null,
+  activityTimer: null,
+  retiredSources: Object.create(null),
   pollRateSec: SAVED_SETTINGS.poll_rate,
   onlyAction: !!SAVED_SETTINGS.only_action,
   subagentsMode: SAVED_SETTINGS.subagents,
@@ -109,18 +117,29 @@ var state = {
   inboxSize: INBOX_SIZE_DEFAULT,
   listV2: false,
   listSnapshot: 0,
+  listTransfer: null,
+  listTransferSeq: 0,
+  listRetryTimer: null,
+  listRetrySignature: '',
   replyAlertsLastReadAt: 0,
   detailSession: '',
   detailKind: '',
+  detailGeneration: 0,
+  pendingReplyFailure: null,
   flow: null,
   lastReplyKey: '',
+  lastReplyGroup: null,
   actionPending: false
 };
 
 var sendQueue = [];
 var sending = false;
+var listFrameMeta = [];
+var replyFrameMeta = [];
+var scopedReceiptMeta = [];
 var sourceReadCache = {};
 var sourceReadInFlight = {};
+var sourceReadEpoch = 0;
 
 // ---------------------------------------------------------------- small helpers
 
@@ -296,7 +315,10 @@ function applyCapabilities(payload) {
   }
   // A new capability announcement can make a reply that was rejected or packed differently
   // deliverable again. Forget the last delivery marker so the next update can be attempted.
-  if (changed) state.lastReplyKey = '';
+  if (changed) {
+    state.lastReplyKey = '';
+    state.lastReplyGroup = null;
+  }
 }
 
 function pluginServesExpectedSources(plugin) {
@@ -393,6 +415,7 @@ function enqueueOpenReply(message) {
   } else {
     sendQueue.splice(firstList, 0, message);
   }
+  trimSendQueue();
   pump();
 }
 
@@ -427,29 +450,96 @@ function shortErrorText(error) {
   return text;
 }
 
+// The native read API can return a promise that never settles when the phone's host is
+// interrupted. Bound it so one lost request cannot pin the source's in-flight slot forever.
+// A late answer after the watchdog rejects is ignored rather than cached.
+function boundedSourceRead(request) {
+  return new Promise(function (resolve, reject) {
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      timer = null;
+      reject({ code: 'TIMEOUT', message: 'Source timed out' });
+    }, SOURCE_READ_TIMEOUT_MS);
+    function finish(error, envelope) {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (error) reject(error);
+      else resolve(envelope);
+    }
+    Promise.resolve(request).then(function (envelope) {
+      finish(null, envelope);
+    }, function (error) {
+      finish(error);
+    });
+  });
+}
+
+function resetSourceReads(retirePinned) {
+  sourceReadEpoch += 1;
+  sourceReadCache = {};
+  // Native reads cannot be cancelled. Keep their physical entries so a mode or cadence
+  // change joins the outstanding request instead of stacking another one behind it.
+  // Temporary subscriptions are cancellable. A runtime stop also retires pinned detail reads;
+  // cadence changes preserve them for their direct consumer.
+  Object.keys(sourceReadInFlight).forEach(function (key) {
+    var entry = sourceReadInFlight[key];
+    if (!entry || entry.native || (entry.preserve && !retirePinned) ||
+        typeof entry.cancel !== 'function') {
+      return;
+    }
+    delete sourceReadInFlight[key];
+    try {
+      entry.cancel();
+    } catch (e) {
+      log('one-shot cancel failed: ' + e);
+    }
+  });
+  state.activeRead = null;
+}
+
 // PebbleKit JS apps can only subscribe to plugin sources; they cannot read one directly.
 // A short-lived subscription is the read: take the first snapshot, then unsubscribe.
 // Reads share an in-flight promise and a short cache so opening several chats, or reopening
 // one, does not start a cold plugin request every time.
 function readSourceOnce(category, item, options) {
-  var key = category + '/' + item;
+  var runtimeEpoch = state.runtimeEpoch;
+  var key = runtimeEpoch + '/' + activePluginUuid + '/' + category + '/' + item;
   var maxAgeMs = options && options.maxAgeMs !== undefined ?
     Number(options.maxAgeMs) : SOURCE_READ_CACHE_MS;
+  var cancellable = !!(options && options.cancellable);
   var cached = sourceReadCache[key];
   if (maxAgeMs > 0 && cached && Date.now() - cached.at <= maxAgeMs) {
     return Promise.resolve(cached.envelope);
   }
-  if (sourceReadInFlight[key]) return sourceReadInFlight[key];
+  var existing = sourceReadInFlight[key];
+  if (existing) {
+    // A direct detail or action consumer pins a shared scheduling read so a cadence reset
+    // cannot cancel the temporary subscription out from under it.
+    if (!cancellable) existing.preserve = true;
+    return existing.promise;
+  }
 
+  var entry = {
+    native: typeof Pebble.readSource === 'function',
+    cancel: null,
+    preserve: !cancellable,
+    promise: null
+  };
   var request;
-  if (typeof Pebble.readSource === 'function') {
+  if (entry.native) {
     try {
-      request = Pebble.readSource({
+      request = boundedSourceRead(Pebble.readSource({
         plugin: activePluginUuid,
         category: category,
         item: item,
         maxStalenessMs: 0
-      });
+      }));
     } catch (e) {
       request = Promise.reject(e);
     }
@@ -476,6 +566,9 @@ function readSourceOnce(category, item, options) {
         if (error) reject(error);
         else resolve(envelope);
       }
+      entry.cancel = function () {
+        finish({ code: 'SUPERSEDED', message: 'Source read superseded' });
+      };
       // The phone gives a plugin request 20 seconds. Do not time out before the plugin can
       // answer a cold start.
       timer = setTimeout(function () {
@@ -509,15 +602,31 @@ function readSourceOnce(category, item, options) {
     });
   }
 
+  var epoch = sourceReadEpoch;
   var tracked = Promise.resolve(request).then(function (envelope) {
-    sourceReadCache[key] = { at: Date.now(), envelope: envelope };
-    delete sourceReadInFlight[key];
+    // A native physical request always releases its slot when it settles, even if a mode
+    // change already advanced the cache epoch. A cancelled temporary subscription was
+    // removed from the table by resetSourceReads.
+    if (sourceReadInFlight[key] === entry) delete sourceReadInFlight[key];
+    // A cadence change invalidates this request's cached result, but its original caller still
+    // receives it and applies its own generation checks. A runtime stop is stronger: the old
+    // consumer must not publish or report anything into the new runtime.
+    if (epoch === sourceReadEpoch && runtimeEpoch === state.runtimeEpoch) {
+      sourceReadCache[key] = { at: Date.now(), envelope: envelope };
+    }
+    if (runtimeEpoch !== state.runtimeEpoch) {
+      throw { code: 'STALE_RUNTIME', message: 'Runtime stopped' };
+    }
     return envelope;
   }, function (error) {
-    delete sourceReadInFlight[key];
+    if (sourceReadInFlight[key] === entry) delete sourceReadInFlight[key];
+    if (runtimeEpoch !== state.runtimeEpoch) {
+      throw { code: 'STALE_RUNTIME', message: 'Runtime stopped' };
+    }
     throw error;
   });
-  sourceReadInFlight[key] = tracked;
+  entry.promise = tracked;
+  sourceReadInFlight[key] = entry;
   return tracked;
 }
 
@@ -548,56 +657,395 @@ function isReplyFrame(dict) {
 function noteSendFailure(message) {
   // A dropped reply frame must not leave the content dedupe marker suppressing the same
   // reply forever. Forget the marker so a later source update or reopen can retransmit.
-  if (isReplyFrame(message)) state.lastReplyKey = '';
-  if (message && message.list_snapshot !== undefined) {
-    if (message.list_snapshot === state.listSnapshot) state.listSignature = '';
-    sendQueue = sendQueue.filter(function (queued) {
-      return queued.list_snapshot !== message.list_snapshot;
-    });
-  } else if (isListMessage(message)) {
-    state.listSignature = '';
+  if (isReplyFrame(message)) {
+    state.lastReplyKey = '';
+    state.lastReplyGroup = null;
   }
 }
 
+// Async action receipts are not detail frames, so they need their own non-wire identity table.
+// Only receipts captured from an open detail are tagged; unscoped receipts are left alone.
+function rememberScopedReceipt(message, sessionId, generation) {
+  scopedReceiptMeta.push({ message: message, sessionId: sessionId, generation: generation });
+}
+
+function scopedReceiptFor(message) {
+  for (var i = 0; i < scopedReceiptMeta.length; i++) {
+    if (scopedReceiptMeta[i].message === message) return scopedReceiptMeta[i];
+  }
+  return null;
+}
+
+function takeScopedReceipt(message) {
+  for (var i = 0; i < scopedReceiptMeta.length; i++) {
+    if (scopedReceiptMeta[i].message === message) {
+      var meta = scopedReceiptMeta[i];
+      scopedReceiptMeta.splice(i, 1);
+      return meta;
+    }
+  }
+  return null;
+}
+
+function scopedReceiptIsLive(meta) {
+  return !!(meta && state.detailSession === meta.sessionId &&
+            state.detailGeneration === meta.generation);
+}
+
+function dropQueuedScopedReceipts(sessionId) {
+  sendQueue = sendQueue.filter(function (message) {
+    var meta = scopedReceiptFor(message);
+    if (!meta) return true;
+    if (sessionId !== undefined && meta.sessionId !== sessionId) return true;
+    takeScopedReceipt(message);
+    return false;
+  });
+}
+
+function dropStaleQueuedReceipts() {
+  if (scopedReceiptMeta.length === 0) return;
+  sendQueue = sendQueue.filter(function (message) {
+    var meta = scopedReceiptFor(message);
+    if (!meta || scopedReceiptIsLive(meta)) return true;
+    takeScopedReceipt(message);
+    return false;
+  });
+}
+
+function enqueueScopedReceipt(message, sessionId, generation) {
+  if (generation === null || generation === undefined) {
+    enqueue(message);
+    return;
+  }
+  rememberScopedReceipt(message, sessionId, generation);
+  enqueue(message);
+}
+
 function dropQueuedDetail() {
+  if (state.pendingReplyFailure) state.pendingReplyFailure = null;
+  dropQueuedScopedReceipts();
+  closeReplyGroups();
   sendQueue = sendQueue.filter(function (message) { return !isDetailMessage(message); });
+}
+
+function dropQueuedDetailFor(sessionId) {
+  if (state.pendingReplyFailure && state.pendingReplyFailure.sessionId === sessionId) {
+    state.pendingReplyFailure = null;
+  }
+  dropQueuedScopedReceipts(sessionId);
+  closeReplyGroups(sessionId);
+  sendQueue = sendQueue.filter(function (message) {
+    return !(isDetailMessage(message) && message.session_id === sessionId);
+  });
+}
+
+// List frames carry no internal protocol keys. Keep their transfer beside the queue so a
+// retried frame, a superseded snapshot, and a completed transfer all stay distinguishable.
+function rememberListFrame(message, transfer) {
+  listFrameMeta.push({ message: message, transfer: transfer });
+}
+
+function listTransferFor(message) {
+  for (var i = 0; i < listFrameMeta.length; i++) {
+    if (listFrameMeta[i].message === message) return listFrameMeta[i].transfer;
+  }
+  return null;
+}
+
+function takeListTransfer(message) {
+  for (var i = 0; i < listFrameMeta.length; i++) {
+    if (listFrameMeta[i].message === message) {
+      var transfer = listFrameMeta[i].transfer;
+      listFrameMeta.splice(i, 1);
+      return transfer;
+    }
+  }
+  return null;
+}
+
+// Replies are a header, ordered chunks, and an end. Track each display group separately so a
+// failed or evicted frame drops only that group's unsent tail, never a newer same-session reply
+// or an unrelated action result.
+function rememberReplyFrame(message, group) {
+  replyFrameMeta.push({ message: message, group: group });
+}
+
+function replyGroupFor(message) {
+  for (var i = 0; i < replyFrameMeta.length; i++) {
+    if (replyFrameMeta[i].message === message) return replyFrameMeta[i].group;
+  }
+  return null;
+}
+
+function takeReplyGroup(message) {
+  for (var i = 0; i < replyFrameMeta.length; i++) {
+    if (replyFrameMeta[i].message === message) {
+      var group = replyFrameMeta[i].group;
+      replyFrameMeta.splice(i, 1);
+      return group;
+    }
+  }
+  return null;
+}
+
+function removeQueuedReplyGroup(group) {
+  sendQueue = sendQueue.filter(function (message) {
+    if (replyGroupFor(message) !== group) return true;
+    takeReplyGroup(message);
+    return false;
+  });
+}
+
+function closeReplyGroups(sessionId) {
+  var groups = [];
+  for (var i = 0; i < replyFrameMeta.length; i++) {
+    var group = replyFrameMeta[i].group;
+    if (sessionId !== undefined && group.sessionId !== sessionId) continue;
+    group.closed = true;
+    if (groups.indexOf(group) === -1) groups.push(group);
+  }
+  groups.forEach(removeQueuedReplyGroup);
+}
+
+function replyGroupQueuedFor(sessionId, except) {
+  for (var i = 0; i < replyFrameMeta.length; i++) {
+    var group = replyFrameMeta[i].group;
+    if (group !== except && !group.failed && !group.closed &&
+        group.sessionId === sessionId) return true;
+  }
+  return false;
+}
+
+function sendReplyFailureNotice(group) {
+  group.notified = true;
+  // A detail message clears any reply header still waiting for chunks, so the watch cannot
+  // complete an old transfer with another message's tail and mark the wrong message read.
+  sendMessageDetail(group.sessionId, group.title, group.status,
+    'Reply interrupted. Reopen the session to retry.', 'reply');
+}
+
+function flushPendingReplyFailure() {
+  var pending = state.pendingReplyFailure;
+  if (!pending) return;
+  var group = pending.group;
+  if (group.closed || state.detailSession !== pending.sessionId ||
+      state.detailKind !== 'reply' || state.detailGeneration !== pending.generation ||
+      replyGroupQueuedFor(pending.sessionId, group)) {
+    state.pendingReplyFailure = null;
+    return;
+  }
+  if (sendQueue.length >= MAX_SEND_QUEUE) return;
+  state.pendingReplyFailure = null;
+  sendReplyFailureNotice(group);
+}
+
+function notifyReplyFailure(group) {
+  if (!group || group.closed || group.notified) return;
+  if (state.detailSession !== group.sessionId || state.detailKind !== 'reply') return;
+  // A newer group for this session is already queued and will replace any stranded header.
+  if (replyGroupQueuedFor(group.sessionId, group)) return;
+  if (sendQueue.length >= MAX_SEND_QUEUE) {
+    // Keep one notice keyed to the current detail. The pump sends it when a slot frees, and
+    // opening/closing a detail or enqueueing a newer group cancels it.
+    state.pendingReplyFailure = {
+      group: group,
+      sessionId: group.sessionId,
+      generation: state.detailGeneration
+    };
+    return;
+  }
+  sendReplyFailureNotice(group);
+}
+
+function failReplyGroup(group) {
+  if (!group || group.failed) return;
+  group.failed = true;
+  var latest = state.lastReplyGroup === group;
+  removeQueuedReplyGroup(group);
+  if (group.closed) return;
+  if (latest && state.lastReplyKey === group.key) state.lastReplyKey = '';
+  // A newer group for this session is already queued and will replace any stranded header.
+  if (replyGroupQueuedFor(group.sessionId, group)) return;
+  notifyReplyFailure(group);
+}
+
+function enqueueReplyGroup(plan, reply) {
+  var key = replyEntryKey(reply);
+  var group = {
+    sessionId: plan.header.session_id,
+    title: plan.header.detail_title || nameFor(plan.header.session_id),
+    status: plan.header.detail_status || '',
+    key: key,
+    failed: false,
+    closed: false,
+    notified: false
+  };
+  state.detailKind = 'reply';
+  // A newer group owns this session's display; an older failure notice is obsolete.
+  state.pendingReplyFailure = null;
+  // Set the dedupe marker and register every frame before the header can be sent. A
+  // synchronous header failure must find the whole group, not a half-enqueued transfer.
+  state.lastReplyKey = key;
+  state.lastReplyGroup = group;
+  var messages = [plan.header];
+  plan.chunks.forEach(function (chunk, index) {
+    messages.push({ session_id: group.sessionId, reply_index: index, reply_chunk: chunk });
+  });
+  messages.push(plan.end);
+  messages.forEach(function (message) {
+    sendQueue.push(message);
+    rememberReplyFrame(message, group);
+  });
+  trimSendQueue();
+  pump();
+}
+
+function abandonListTransfer(transfer, keepSignature) {
+  if (!transfer) return;
+  if (state.listTransfer === transfer) {
+    state.listTransfer = null;
+    if (!keepSignature && transfer.signature === state.listSignature) {
+      state.listSignature = '';
+    }
+  }
+  sendQueue = sendQueue.filter(function (message) {
+    if (listTransferFor(message) !== transfer) return true;
+    takeListTransfer(message);
+    return false;
+  });
+}
+
+function scheduleListRetry(signature) {
+  // A dropped AppMessage may already have reached the watch before its acknowledgement was
+  // lost. Resending one packed frame could repeat a nonzero sequence or a final commit, so the
+  // only safe retry is a complete snapshot with a fresh identity. One retry per failure.
+  if (state.listRetryTimer) return;
+  if (!state.installed) {
+    if (signature === state.listSignature) state.listSignature = '';
+    return;
+  }
+  state.listRetrySignature = signature;
+  state.listRetryTimer = setTimeout(function () {
+    state.listRetryTimer = null;
+    var retrySignature = state.listRetrySignature;
+    state.listRetrySignature = '';
+    // A newer snapshot, a completed one, or a new watch hello already owns the list.
+    if (!state.installed || state.listTransfer || state.listSignature !== retrySignature) return;
+    sendList(true, 2);
+  }, 250);
+}
+
+function trimSendQueue() {
+  while (sendQueue.length > MAX_SEND_QUEUE) {
+    var dropped = sendQueue.shift();
+    var transfer = takeListTransfer(dropped);
+    var replyGroup = takeReplyGroup(dropped);
+    takeScopedReceipt(dropped);
+    // A list is only useful as a complete snapshot. If the bound forced out one of its
+    // frames, drop the rest of that transfer and let the next real update start clean.
+    if (transfer) abandonListTransfer(transfer);
+    // A reply is only useful with its header, chunks, and end together. Evicting one frame
+    // must not leave a tail that an older or newer header could consume.
+    if (replyGroup) failReplyGroup(replyGroup);
+  }
 }
 
 function enqueue(message) {
   if (!message) return;
   sendQueue.push(message);
-  if (sendQueue.length > 120) sendQueue.splice(0, sendQueue.length - 120);
+  trimSendQueue();
   pump();
 }
 
-function enqueueList(messages) {
-  // A newer snapshot makes an older one obsolete. Drop queued list traffic so a burst of
-  // session updates cannot leave the watch a minute behind.
-  sendQueue = sendQueue.filter(function (message) { return !isListMessage(message); });
-  messages.forEach(function (message) { sendQueue.push(message); });
-  if (sendQueue.length > 120) sendQueue.splice(0, sendQueue.length - 120);
+function enqueueList(messages, signature, snapshot, attempt) {
+  if (!messages || messages.length === 0) return;
+  // A new transfer takes ownership of the list; any pending retry for the old one is obsolete.
+  if (state.listRetryTimer) {
+    clearTimeout(state.listRetryTimer);
+    state.listRetryTimer = null;
+    state.listRetrySignature = '';
+  }
+  // A newer snapshot makes an older one obsolete. Remove only queued list frames; replies,
+  // detail errors, and action results waiting in the same queue stay intact.
+  sendQueue = sendQueue.filter(function (message) {
+    if (!isListMessage(message)) return true;
+    takeListTransfer(message);
+    return false;
+  });
+  var transfer = {
+    sequence: ++state.listTransferSeq,
+    signature: signature,
+    snapshot: snapshot || 0,
+    attempt: attempt || 1,
+    total: messages.length,
+    acked: 0
+  };
+  state.listTransfer = transfer;
+  messages.forEach(function (message) {
+    sendQueue.push(message);
+    rememberListFrame(message, transfer);
+  });
+  trimSendQueue();
   pump();
+}
+
+function retryFailedSend(message, error) {
+  takeScopedReceipt(message);
+  var transfer = listTransferFor(message);
+  if (transfer) {
+    takeListTransfer(message);
+    if (transfer === state.listTransfer) {
+      var retry = transfer.attempt < 2;
+      // Drop every unsent frame from the failed snapshot. A frame whose acknowledgement was
+      // lost may already have reached the watch, so resending that frame is not safe. The one
+      // allowed recovery is a complete snapshot with a fresh transfer identity.
+      abandonListTransfer(transfer, retry);
+      if (retry) scheduleListRetry(transfer.signature);
+    }
+    // A newer snapshot already replaced this one; its queued frames and any unrelated commands
+    // stay untouched.
+    log('send failed: ' + JSON.stringify(error));
+    setTimeout(pump, 250);
+    return;
+  }
+  var group = takeReplyGroup(message);
+  if (group) {
+    failReplyGroup(group);
+    log('send failed: ' + JSON.stringify(error));
+    setTimeout(pump, 250);
+    return;
+  }
+  noteSendFailure(message);
+  log('send failed: ' + JSON.stringify(error));
+  setTimeout(pump, 250);
 }
 
 function pump() {
+  flushPendingReplyFailure();
+  dropStaleQueuedReceipts();
   if (sending || sendQueue.length === 0) return;
   sending = true;
   var message = sendQueue.shift();
   try {
     Pebble.sendAppMessage(message, function () {
       sending = false;
+      var transfer = takeListTransfer(message);
+      if (transfer) {
+        transfer.acked++;
+        if (transfer === state.listTransfer && transfer.acked >= transfer.total) {
+          state.listTransfer = null;
+        }
+      }
+      takeReplyGroup(message);
+      takeScopedReceipt(message);
       pump();
     }, function (error) {
       sending = false;
-      noteSendFailure(message);
-      log('send failed: ' + JSON.stringify(error));
-      setTimeout(pump, 250);
+      retryFailedSend(message, error);
     });
   } catch (e) {
     sending = false;
-    noteSendFailure(message);
-    log('send threw: ' + e);
-    setTimeout(pump, 250);
+    retryFailedSend(message, e);
   }
 }
 
@@ -976,16 +1424,25 @@ function listSignature(sessions, footer) {
   sessions.forEach(function (session) {
     signature.push([session.id, session.name, session.flags, session.subagentCount || 0].join('\u0001'));
   });
-  return signature.join('\u0002') + '\u0003' + footer;
+  // Negotiated format and inbox size are part of the transfer identity. A legacy list already
+  // in flight must not suppress the first packed or larger-inbox transfer for the same rows.
+  return signature.join('\u0002') + '\u0003' + footer + '\u0004' +
+    (state.listV2 ? 'packed' : 'legacy') + ':' + state.inboxSize;
 }
 
-function sendList(force) {
+function sendList(force, attempt) {
   var grouped = state.subagentsMode === 'number' ?
     activeSubagentGroups() : { counts: Object.create(null), unmapped: 0 };
   var sessions = mergedSessions(grouped.counts);
   var footer = statusText(sessions, grouped);
   var signature = listSignature(sessions, footer);
   if (!force && signature === state.listSignature) return;
+  // A hello or heartbeat that finds the same list still being delivered must not replace the
+  // frames already acknowledged. Keep the in-progress transfer until its final frame is acked.
+  if (state.listTransfer && state.listTransfer.signature === signature) return;
+  // A full-snapshot retry is already armed for this data; a hello during the host backoff
+  // must wait for it instead of starting a second recovery.
+  if (state.listRetryTimer && signature === state.listRetrySignature) return;
   state.listSignature = signature;
   if (force) state.lastListForceAt = Date.now();
 
@@ -998,7 +1455,7 @@ function sendList(force) {
       legacy.push(row);
     });
     legacy.push({ list_end: 1, status_text: footer });
-    enqueueList(legacy);
+    enqueueList(legacy, signature, 0, attempt);
   }
   if (!state.listV2) {
     enqueueLegacyList();
@@ -1064,7 +1521,7 @@ function sendList(force) {
     enqueueLegacyList();
     return;
   }
-  enqueueList(messages);
+  enqueueList(messages, signature, state.listSnapshot, attempt);
 }
 
 function rebuild(force) {
@@ -1319,10 +1776,13 @@ function onPermissions(envelope) {
 }
 
 function refreshPermissionsForDetail(sessionId, callback) {
+  var runtimeEpoch = state.runtimeEpoch;
   readSourceOnce('opencode', 'permission').then(function (envelope) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     onPermissions(envelope);
     callback(null);
   }).catch(function (error) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     state.errors.permission = errorCode(error);
     callback(error);
   });
@@ -1539,6 +1999,9 @@ function noReplyMessage(sessionId) {
 
 function sendMessageDetail(sessionId, title, status, text, kind) {
   state.detailKind = kind || 'message';
+  if (state.pendingReplyFailure && state.pendingReplyFailure.sessionId === sessionId) {
+    state.pendingReplyFailure = null;
+  }
   if (utf8ByteLength(sessionId) > MAX_REPLY_SESSION_ID_BYTES) {
     log('detail message cannot be routed: unsupported session ID length');
     return false;
@@ -1663,6 +2126,7 @@ function sendReplyUnavailable(sessionId, text) {
 function sendReplyDetail(sessionId) {
   var reply = replyEntryFor(sessionId);
   if (!reply || !reply.hasText) {
+    state.lastReplyGroup = null;
     var status = reply && reply.status ? reply.status : 'No reply';
     sendMessageDetail(sessionId, nameFor(sessionId), status, noReplyMessage(sessionId));
     return;
@@ -1670,15 +2134,11 @@ function sendReplyDetail(sessionId) {
   state.detailKind = 'reply';
   var plan = buildReplyPlan(reply);
   if (plan.error) {
+    state.lastReplyGroup = null;
     sendReplyUnavailable(sessionId, plan.error);
     return;
   }
-  enqueue(plan.header);
-  plan.chunks.forEach(function (chunk, index) {
-    enqueue({ session_id: sessionId, reply_index: index, reply_chunk: chunk });
-  });
-  enqueue(plan.end);
-  state.lastReplyKey = replyEntryKey(reply);
+  enqueueReplyGroup(plan, reply);
 }
 
 function waitingText(sessionId) {
@@ -1692,7 +2152,9 @@ function waitingText(sessionId) {
 
 function refreshFocusedReply(sessionId, sendFallback) {
   var readRevision = state.replyRevision;
+  var runtimeEpoch = state.runtimeEpoch;
   readSourceOnce('opencode', 'reply', { maxAgeMs: 0 }).then(function (envelope) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     applyReply(envelope, true, readRevision, sessionId);
     if (state.detailSession !== sessionId || state.detailKind === 'question') return;
     var entry = replyEntryFor(sessionId);
@@ -1705,6 +2167,7 @@ function refreshFocusedReply(sessionId, sendFallback) {
         entry && entry.status ? entry.status : 'No reply', noReplyMessage(sessionId), 'reply');
     }
   }).catch(function (error) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     state.errors.reply = errorCode(error);
     if (sendFallback && state.detailSession === sessionId && state.detailKind !== 'question') {
       sendMessageDetail(sessionId, nameFor(sessionId), 'Reply unavailable',
@@ -1734,7 +2197,9 @@ function refreshReplyForDetail(sessionId) {
   // The replies subscription only refreshes every 60 seconds. Never trust the cached entry alone:
   // a session that just finished a reply would otherwise keep showing the app-open snapshot.
   var replyRevision = state.replyRevision;
+  var runtimeEpoch = state.runtimeEpoch;
   readSourceOnce('opencode', 'replies', { maxAgeMs: 0 }).then(function (envelope) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     onReplies(envelope, replyRevision);
     if (state.detailSession !== sessionId || state.detailKind !== 'reply') return;
     var fresh = replyEntryFor(sessionId);
@@ -1755,6 +2220,7 @@ function refreshReplyForDetail(sessionId) {
       }
     }
   }).catch(function (error) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     state.errors.replies = errorCode(error);
     // Keep a cached reply visible when only the refresh failed.
     if ((!entry || !entry.hasText) && state.detailSession === sessionId &&
@@ -1920,6 +2386,8 @@ function submitFlow() {
   state.flow = null;
   state.actionPending = true;
   var sessionId = flow.sessionId;
+  // A close/reopen changes the detail generation; an old answer receipt must not reappear.
+  var detailGeneration = state.detailGeneration;
   var formId = flow.form.formId;
   var answer = flow.answers;
 
@@ -1940,14 +2408,16 @@ function submitFlow() {
     }
     var text = result && typeof result.text === 'string' && result.text ? result.text : 'OpenCode accepted the answer.';
     if (text.length > 220) text = text.slice(0, 220);
-    if (state.detailSession === sessionId) {
-      enqueue({ result_ok: 1, result_text: text, session_id: sessionId });
+    if (state.detailSession === sessionId && state.detailGeneration === detailGeneration) {
+      enqueueScopedReceipt({ result_ok: 1, result_text: text, session_id: sessionId },
+        sessionId, detailGeneration);
     }
     rebuild(true);
   }).catch(function (error) {
     state.actionPending = false;
-    if (state.detailSession === sessionId) {
-      enqueue({ result_ok: 0, result_text: shortErrorText(error), session_id: sessionId });
+    if (state.detailSession === sessionId && state.detailGeneration === detailGeneration) {
+      enqueueScopedReceipt({ result_ok: 0, result_text: shortErrorText(error), session_id: sessionId },
+        sessionId, detailGeneration);
     }
     rebuild();
   });
@@ -1956,6 +2426,7 @@ function submitFlow() {
 function decidePermission(sessionId, requestId, decision) {
   if (state.permissionPending) return;
   state.permissionPending = true;
+  var detailGeneration = state.detailGeneration;
   Promise.resolve().then(function () {
     return Pebble.invokeAction({
       plugin: activePluginUuid,
@@ -1982,14 +2453,16 @@ function decidePermission(sessionId, requestId, decision) {
     var text = result && typeof result.text === 'string' && result.text ? result.text :
       (decision === 'reject' ? 'Permission rejected.' : 'Permission approved.');
     if (text.length > 220) text = text.slice(0, 220);
-    if (state.detailSession === sessionId) {
-      enqueue({ result_ok: 1, result_text: text, session_id: sessionId });
+    if (state.detailSession === sessionId && state.detailGeneration === detailGeneration) {
+      enqueueScopedReceipt({ result_ok: 1, result_text: text, session_id: sessionId },
+        sessionId, detailGeneration);
     }
     rebuild(true);
   }).catch(function (error) {
     state.permissionPending = false;
-    if (state.detailSession === sessionId) {
-      enqueue({ result_ok: 0, result_text: sendErrorText(error), session_id: sessionId });
+    if (state.detailSession === sessionId && state.detailGeneration === detailGeneration) {
+      enqueueScopedReceipt({ result_ok: 0, result_text: sendErrorText(error), session_id: sessionId },
+        sessionId, detailGeneration);
     }
     rebuild();
   });
@@ -2228,9 +2701,12 @@ function selectChoice(index) {
 // ---------------------------------------------------------------- detail lifecycle
 
 function openDetail(sessionId) {
+  state.detailGeneration += 1;
+  state.pendingReplyFailure = null;
   state.detailSession = sessionId;
   state.detailKind = '';
   state.lastReplyKey = '';
+  state.lastReplyGroup = null;
   state.flow = null;
   state.actionPending = false;
   dropQueuedDetail();
@@ -2253,12 +2729,15 @@ function continueQuestionOrReply(sessionId) {
 
   // Chat status or the active map can say "Waiting for input" before the question source
   // has polled. Read that source once before falling back to the reply view.
+  var runtimeEpoch = state.runtimeEpoch;
   readSourceOnce('opencode', 'question').then(function (envelope) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     onQuestions(envelope);
     if (state.detailSession === sessionId && !state.flow && !startQuestion(sessionId)) {
       refreshReplyForDetail(sessionId);
     }
   }).catch(function (error) {
+    if (runtimeEpoch !== state.runtimeEpoch) return;
     state.errors.question = errorCode(error);
     if (state.detailSession === sessionId && !state.flow) {
       refreshReplyForDetail(sessionId);
@@ -2308,12 +2787,26 @@ function isRetiredError(error) {
   return /updated or removed|subscribe again|retired/i.test(message);
 }
 
+function hasRetiredSources() {
+  for (var key in state.retiredSources) {
+    if (Object.prototype.hasOwnProperty.call(state.retiredSources, key)) return true;
+  }
+  return false;
+}
+
+function clearRetiredSource(key) {
+  if (!state.retiredSources[key]) return;
+  delete state.retiredSources[key];
+  if (!hasRetiredSources()) cancelResubscribe();
+}
+
 function cancelResubscribe() {
   if (state.resubscribeTimer) {
     clearTimeout(state.resubscribeTimer);
     state.resubscribeTimer = null;
   }
   state.resubscribeAttempts = 0;
+  state.retiredSources = Object.create(null);
 }
 
 function scheduleResubscribe() {
@@ -2350,41 +2843,187 @@ function stopPolling() {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
+  cancelActivityTimer();
   state.polling = false;
 }
 
 // The launch read is optional. Older watchapp PKJS builds do not expose Pebble.readSource, so
 // their first active_session subscription is the immediate launch request instead.
 function startLaunchActiveRead() {
-  if (state.launchActiveStarted || typeof Pebble.readSource !== 'function') return;
+  if (state.launchActiveStarted || state.pollRateSec > 0 ||
+      typeof Pebble.readSource !== 'function') return;
   state.launchActiveStarted = true;
-  var generation = state.subscriptionGeneration;
-  function current() {
-    return generation === state.subscriptionGeneration && state.pollRateSec <= 0 &&
-      state.subscribed && !!state.installed;
+  requestActiveSession({ startup: true });
+}
+
+function startRuntime() {
+  if (state.runtimeStarted || !state.installed) return;
+  state.runtimeStarted = true;
+  if (state.pollRateSec <= 0) startLaunchActiveRead();
+  applyPollingMode();
+}
+
+// A ready transition that loses the plugin, or switches to a different plugin UUID, must
+// leave nothing from the old runtime able to publish or reschedule.
+function stopRuntime() {
+  // Only a runtime stop advances this epoch. Normal cadence changes keep it stable so native
+  // reads can be reused without letting a stopped runtime leak into the next one.
+  state.runtimeEpoch += 1;
+  stopSubscriptions();
+  stopPolling();
+  cancelResubscribe();
+  resetSourceReads(true);
+  state.runtimeStarted = false;
+  state.schedulingApplied = false;
+  state.launchActiveStarted = false;
+  state.startupActiveGeneration = -1;
+  state.startupActiveValidUntil = null;
+  state.startupActiveSettler = null;
+  state.activeSubscriptionGeneration = -1;
+  state.activeSubscriptionValidUntil = null;
+  state.retiredSources = Object.create(null);
+}
+
+function activeReadIsCurrent(generation, manual, runtimeEpoch) {
+  if (runtimeEpoch !== state.runtimeEpoch) return false;
+  if (manual) {
+    return state.pollRateSec > 0 && generation === state.pollGeneration &&
+      !!state.installed;
   }
-  readSourceOnce('opencode', 'active_session', { maxAgeMs: 0 }).then(function (envelope) {
-    if (!current()) return;
-    if (!envelope || !Array.isArray(envelope.instances)) return;
-    var validUntil = sourceValidUntilMs(envelope);
-    if (state.activeSubscriptionGeneration === generation) {
-      var subscriptionValidUntil = state.activeSubscriptionValidUntil;
-      // A live subscription snapshot already delivered is at least as useful unless the
-      // one-shot can prove it is newer. Missing validity on either side keeps the subscription.
-      if (validUntil === null || subscriptionValidUntil === null ||
-          validUntil <= subscriptionValidUntil) return;
+  return state.pollRateSec <= 0 && generation === state.subscriptionGeneration &&
+    state.subscribed && !!state.installed;
+}
+
+// A startup read keeps its original strict arbitration. An explicit refresh is allowed to
+// replace a subscription snapshot that arrived before it, but only when no newer live
+// snapshot landed while the read was in flight. A comparable older timestamp always loses.
+function activeSnapshotWins(envelope, generation, startup, startRevision) {
+  var validUntil = sourceValidUntilMs(envelope);
+  if (state.activeSubscriptionGeneration !== generation) return true;
+  var subscriptionValidUntil = state.activeSubscriptionValidUntil;
+  if (startup) {
+    return validUntil !== null && subscriptionValidUntil !== null &&
+      validUntil > subscriptionValidUntil;
+  }
+  if (validUntil === null || subscriptionValidUntil === null) {
+    // With either side missing a timestamp, only an unchanged revision proves no live
+    // update was accepted while the explicit read was in flight.
+    return state.activeSubscriptionRevision === startRevision;
+  }
+  return validUntil > subscriptionValidUntil;
+}
+
+// One active physical read serves startup, explicit refreshes, and the manual activity timer.
+// Callers join the same promise so repeated req 1 hellos cannot publish the same snapshot
+// more than once.
+function ensureActiveRead(options) {
+  if (!state.installed) return Promise.resolve(null);
+  var manual = state.pollRateSec > 0;
+  var generation = manual ? state.pollGeneration : state.subscriptionGeneration;
+  var runtimeEpoch = state.runtimeEpoch;
+  var existing = state.activeRead;
+  if (existing && existing.manual === manual && existing.generation === generation &&
+      existing.runtimeEpoch === runtimeEpoch) {
+    return existing.promise;
+  }
+  var startup = !!(options && options.startup);
+  var explicit = !!(options && options.explicit);
+  var entry = {
+    manual: manual,
+    generation: generation,
+    runtimeEpoch: runtimeEpoch,
+    startup: startup,
+    explicit: explicit,
+    subscriptionRevision: state.activeSubscriptionRevision,
+    promise: null
+  };
+  state.activeRead = entry;
+  var handled = readSourceOnce('opencode', 'active_session',
+    { maxAgeMs: 0, cancellable: true }).then(function (envelope) {
+    if (!activeReadIsCurrent(generation, manual, runtimeEpoch)) return;
+    // A missing or malformed success is not a legitimate empty snapshot; keep the last known
+    // running state instead of fabricating an empty list.
+    if (!envelope || !Array.isArray(envelope.instances)) {
+      if (manual && !explicit) {
+        state.errors.active = 'INVALID_RESPONSE';
+        log('active_session activity returned an invalid snapshot');
+        rebuild();
+      }
+      return;
     }
-    state.startupActiveGeneration = generation;
-    state.startupActiveValidUntil = validUntil;
+    if (!manual && !activeSnapshotWins(envelope, generation, startup,
+        entry.subscriptionRevision)) return;
+    state.errors.active = null;
+    if (!manual) {
+      state.startupActiveGeneration = generation;
+      state.startupActiveValidUntil = sourceValidUntilMs(envelope);
+    }
     onActive(envelope);
-    if (state.startupActiveSettler && state.startupActiveGeneration === generation) {
+    if (!manual && startup && state.startupActiveSettler &&
+        state.startupActiveGeneration === generation) {
       state.startupActiveSettler();
     }
-  }).catch(function () {
-    // A launch read failure changes no source status and never resubscribes. The normal
-    // active subscription still owns success, error, and fallback handling.
-    return;
+  }, function (error) {
+    if (!activeReadIsCurrent(generation, manual, runtimeEpoch)) return;
+    if (manual && !explicit) {
+      state.errors.active = errorCode(error);
+      log('active_session activity error: ' + errorCode(error));
+      rebuild();
+    }
   });
+  entry.promise = handled.then(function () {
+    if (state.activeRead === entry) state.activeRead = null;
+  }, function () {
+    if (state.activeRead === entry) state.activeRead = null;
+  });
+  return entry.promise;
+}
+
+// One refresh path serves both scheduling modes. Subscription mode arbitrates against the
+// latest live snapshot; manual mode hands the read to the independent activity timer so a
+// slow chat_status cycle cannot delay the next running-session refresh.
+function requestActiveSession(options) {
+  if (!state.installed) return Promise.resolve(null);
+  if (state.pollRateSec > 0) return pollActivity(state.pollGeneration, options);
+  return ensureActiveRead(options);
+}
+
+function cancelActivityTimer() {
+  if (!state.activityTimer) return;
+  clearTimeout(state.activityTimer);
+  state.activityTimer = null;
+}
+
+function scheduleActivityPoll(generation) {
+  if (state.pollGeneration !== generation || state.pollRateSec <= 0 || !state.installed) return;
+  // Keep the first accepted plan. An explicit refresh must not move an already scheduled tick.
+  if (state.activityTimer) return;
+  state.activityTimer = setTimeout(function () {
+    state.activityTimer = null;
+    if (state.pollGeneration !== generation || state.pollRateSec <= 0 || !state.installed) {
+      return;
+    }
+    // Arm the next fixed tick before any read work, so slow reads cannot shift the cadence.
+    scheduleActivityPoll(generation);
+    // A read already in flight publishes its own result. This tick skips rather than queueing
+    // another request behind it.
+    if (state.activeRead) return;
+    pollActivity(generation);
+  }, state.pollRateSec * 1000);
+}
+
+function startActivityPolling() {
+  if (state.pollRateSec <= 0 || !state.installed) return;
+  scheduleActivityPoll(state.pollGeneration);
+}
+
+// Manual active reads run on the fixed activity cadence. Explicit refreshes use the same
+// single-read manager but leave the periodic timer alone.
+function pollActivity(generation, options) {
+  if (state.pollGeneration !== generation || state.pollRateSec <= 0 || !state.installed) {
+    return Promise.resolve(null);
+  }
+  return ensureActiveRead(options);
 }
 
 function acceptActiveSubscription(envelope, generation) {
@@ -2394,8 +3033,15 @@ function acceptActiveSubscription(envelope, generation) {
   if (state.startupActiveGeneration === generation &&
       state.startupActiveValidUntil !== null && validUntil !== null &&
       validUntil < state.startupActiveValidUntil) return false;
+  // A live source must not move backward in time. Reject before advancing the revision so a
+  // stale snapshot cannot invalidate an explicit read that is already in flight.
+  if (state.activeSubscriptionGeneration === generation &&
+      state.activeSubscriptionValidUntil !== null && validUntil !== null &&
+      validUntil < state.activeSubscriptionValidUntil) return false;
   state.activeSubscriptionGeneration = generation;
   state.activeSubscriptionValidUntil = validUntil;
+  // Explicit no-timestamp refreshes use this revision to detect a live update during the read.
+  state.activeSubscriptionRevision += 1;
   if (state.startupActiveGeneration === generation) {
     state.startupActiveGeneration = -1;
     state.startupActiveValidUntil = null;
@@ -2404,7 +3050,7 @@ function acceptActiveSubscription(envelope, generation) {
 }
 
 function pollRead(category, item, key, handler, generation) {
-  return readSourceOnce(category, item, { maxAgeMs: 0 }).then(function (envelope) {
+  return readSourceOnce(category, item, { maxAgeMs: 0, cancellable: true }).then(function (envelope) {
     if (state.pollGeneration !== generation) return;
     state.errors[key] = null;
     handler(envelope);
@@ -2479,17 +3125,17 @@ function pollSources(firstStage) {
   if (state.pollRateSec <= 0 || !state.installed || state.polling) return;
   var generation = state.pollGeneration;
   state.polling = true;
+  var activeRead = firstStage ? ensureActiveRead({ startup: true }) : null;
   var coreReads = firstStage ? [
-    pollRead('opencode', 'active_session', 'active', onActive, generation),
+    activeRead,
     pollRead('agent', 'configured', 'configured', onConfigured, generation),
     pollRead('agent', 'chats', 'chats', onChats, generation)
   ] : [
     pollRead('agent', 'configured', 'configured', onConfigured, generation),
-    pollRead('agent', 'chats', 'chats', onChats, generation),
-    pollRead('opencode', 'active_session', 'active', onActive, generation)
+    pollRead('agent', 'chats', 'chats', onChats, generation)
   ];
   var detailReads = firstStage ?
-    pollStartupGate(generation, [coreReads[0], coreReads[2]]) : pollDetailReads(generation);
+    pollStartupGate(generation, [activeRead, coreReads[2]]) : pollDetailReads(generation);
   Promise.all(coreReads.concat([detailReads])).then(function () {
     if (state.pollGeneration !== generation) return;
     state.polling = false;
@@ -2506,11 +3152,20 @@ function pollSources(firstStage) {
 }
 
 function applyPollingMode() {
+  // The first application follows the startup launch read. Later mode or cadence changes
+  // start a new read generation so an old in-flight snapshot cannot feed the new mode.
+  if (state.runtimeStarted) {
+    if (state.schedulingApplied) resetSourceReads(false);
+    state.schedulingApplied = true;
+  }
   if (state.pollRateSec > 0) {
     cancelResubscribe();
     stopSubscriptions();
     stopPolling();
-    if (state.installed) pollSources(true);
+    if (state.installed) {
+      pollSources(true);
+      startActivityPolling();
+    }
   } else {
     stopPolling();
     cancelResubscribe();
@@ -2587,7 +3242,9 @@ function subscribeSource(category, item, key, onData, generation, settled, optio
       onData: function (envelope) {
         if (state.subscriptionGeneration !== generation || !state.subscribed) return;
         state.errors[key] = null;
-        cancelResubscribe();
+        // A healthy source clears its own retirement only. Data from an unrelated source
+        // must not cancel the reconnect that a retired source still needs.
+        clearRetiredSource(key);
         onData(envelope);
         if (settled) settled();
       },
@@ -2595,7 +3252,10 @@ function subscribeSource(category, item, key, onData, generation, settled, optio
         if (state.subscriptionGeneration !== generation || !state.subscribed) return;
         state.errors[key] = errorCode(error);
         log(key + ' error: ' + errorCode(error) + ' ' + (error && error.message ? error.message : ''));
-        if (isRetiredError(error)) scheduleResubscribe();
+        if (isRetiredError(error)) {
+          state.retiredSources[key] = true;
+          scheduleResubscribe();
+        }
         rebuild();
         if (settled) settled();
       }
@@ -2615,6 +3275,7 @@ function subscribeSource(category, item, key, onData, generation, settled, optio
 function startSubscriptions() {
   if (state.subscribed) return;
   state.subscribed = true;
+  state.retiredSources = Object.create(null);
   var generation = state.subscriptionGeneration;
   var opened = false;
   var coreSettled = {};
@@ -2665,8 +3326,7 @@ function ensurePlugin() {
   if (state.installed) return;
   if (pluginInstalled()) {
     state.installed = true;
-    if (state.pollRateSec <= 0) startLaunchActiveRead();
-    applyPollingMode();
+    startRuntime();
   }
 }
 
@@ -2703,6 +3363,7 @@ function beginPromptUpload(payload) {
   }
   state.promptUpload = {
     sessionId: sessionId,
+    generation: state.detailSession === sessionId ? state.detailGeneration : null,
     delivery: Number(payload.send_delivery) === 1 ? 'steer' : 'queue',
     count: count,
     next: 0,
@@ -2742,7 +3403,15 @@ function finishPromptUpload() {
   upload.sending = true;
   var delivery = upload.delivery;
   var sessionId = upload.sessionId;
+  var generation = upload.generation;
   state.promptUpload = null;
+
+  function resultIsLive() {
+    // Preserve sends made without an open detail; only a detail that changed since the upload
+    // began makes the receipt stale.
+    return generation === null ||
+      (state.detailSession === sessionId && state.detailGeneration === generation);
+  }
 
   Promise.resolve().then(function () {
     return Pebble.invokeAction({
@@ -2754,13 +3423,19 @@ function finishPromptUpload() {
     var text = result && typeof result.text === 'string' && result.text ? result.text :
       (delivery === 'steer' ? 'Message steered into OpenCode.' : 'Message queued for OpenCode.');
     if (text.length > 220) text = text.slice(0, 220);
-    enqueue({ send_ok: 1, send_result_text: text, session_id: sessionId });
+    if (resultIsLive()) {
+      enqueueScopedReceipt({ send_ok: 1, send_result_text: text, session_id: sessionId },
+        sessionId, generation);
+    }
     clearAttentionFor(sessionId);
     var entry = replyEntryFor(sessionId);
     if (entry && entry.messageId && entry.complete) markReplyViewed(sessionId, entry.messageId);
     rebuild(true);
   }).catch(function (error) {
-    enqueue({ send_ok: 0, send_result_text: sendErrorText(error), session_id: sessionId });
+    if (resultIsLive()) {
+      enqueueScopedReceipt({ send_ok: 0, send_result_text: sendErrorText(error), session_id: sessionId },
+        sessionId, generation);
+    }
     rebuild();
   });
 }
@@ -2770,11 +3445,15 @@ function handleWatchMessage(payload) {
   // The watch advertises its reply buffer and inbox before any payload that depends on them.
   applyCapabilities(payload);
   if (payload.req) {
-    if (Number(payload.req) === 2) {
+    var req = Number(payload.req);
+    if (req === 2) {
       state.autoReadChecked = false;
       maybeAutoMarkRead();
     }
     ensurePlugin();
+    // Explicit watch refresh (req 1) reads active sessions now instead of waiting for the
+    // next poll. Repeated hellos (req 2) keep their startup read only.
+    if (req === 1 && state.installed) requestActiveSession({ explicit: true });
     sendList(true);
   }
   if (payload.open_reply !== undefined) {
@@ -2806,13 +3485,19 @@ function handleWatchMessage(payload) {
       Number(payload.permission_choice) === 1 ? 'reject' : 'once');
   }
   if (payload.detail_close && payload.session_id) {
-    if (String(payload.session_id) === state.detailSession) {
+    var closedSession = String(payload.session_id);
+    // The watch is no longer on this detail. Drop frames that have not gone out yet so a
+    // closed question or reply cannot arrive after the user has moved on.
+    dropQueuedDetailFor(closedSession);
+    if (closedSession === state.detailSession) {
+      state.detailGeneration += 1;
       state.detailSession = '';
       state.detailKind = '';
       state.lastReplyKey = '';
+      state.lastReplyGroup = null;
       state.flow = null;
       if (state.promptUpload &&
-          state.promptUpload.sessionId === String(payload.session_id)) {
+          state.promptUpload.sessionId === closedSession) {
         state.promptUpload = null;
       }
     }
@@ -2895,11 +3580,16 @@ Pebble.addEventListener('configmessage', function (event) {
 });
 
 Pebble.addEventListener('ready', function () {
+  var previousUuid = activePluginUuid;
   state.installed = pluginInstalled();
-  if (state.installed) {
-    if (state.pollRateSec <= 0) startLaunchActiveRead();
-    applyPollingMode();
-  } else {
+  // Message-first startup can select the legacy UUID before the full plugin list is visible.
+  // A UUID change is a different runtime, not an idempotent repeat of that startup.
+  var uuidChanged = previousUuid !== activePluginUuid;
+  if (!state.installed) {
+    stopRuntime();
     rebuild(true);
+  } else {
+    if (uuidChanged) stopRuntime();
+    startRuntime();
   }
 });

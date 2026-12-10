@@ -47,6 +47,28 @@ int main(void) {
   assert(oc_list_protocol_begin(&state, 13, 1, 2, 2));
   assert(oc_list_protocol_finish(&state));
   assert(!state.active);
+
+  OcLegacyListState legacy = {0};
+  assert(!oc_legacy_list_complete(&legacy));
+  assert(!oc_legacy_list_row(&legacy, 0));
+  assert(oc_legacy_list_begin(&legacy, -1) == false);
+  assert(oc_legacy_list_begin(&legacy, OC_LEGACY_LIST_MAX_ROWS + 1) == false);
+  assert(!legacy.active);
+  assert(oc_legacy_list_begin(&legacy, 0));
+  assert(oc_legacy_list_complete(&legacy));
+  oc_legacy_list_reset(&legacy);
+  assert(oc_legacy_list_begin(&legacy, 3));
+  assert(oc_legacy_list_row(&legacy, 0) == OC_LEGACY_ROW_NEW);
+  assert(oc_legacy_list_row(&legacy, 2) == OC_LEGACY_ROW_NEW);
+  assert(!oc_legacy_list_complete(&legacy));
+  assert(oc_legacy_list_row(&legacy, 0) == OC_LEGACY_ROW_DUPLICATE);
+  assert(!oc_legacy_list_complete(&legacy));
+  assert(oc_legacy_list_row(&legacy, 3) == OC_LEGACY_ROW_INVALID);
+  assert(oc_legacy_list_row(&legacy, -1) == OC_LEGACY_ROW_INVALID);
+  assert(oc_legacy_list_row(&legacy, 1) == OC_LEGACY_ROW_NEW);
+  assert(oc_legacy_list_complete(&legacy));
+  oc_legacy_list_reset(&legacy);
+  assert(!oc_legacy_list_complete(&legacy));
   puts("watch list protocol harness passed");
   return 0;
 }

@@ -201,6 +201,34 @@ globalThis.__ocStatusBundled = true;
       if (state && typeof state === 'object') snapshotCacheContexts.delete(state);
     }
 
+    // Request-scoped cache state. The state object is created once per source
+    // call by load(), so this map is effectively request-scoped. Keep the
+    // context instead of deleting it after a generation mismatch so a final
+    // fence can still tell that cache data was served during this request.
+    function cacheContext(state) {
+      if (!state || typeof state !== 'object') return null;
+      var context = snapshotCacheContexts.get(state);
+      if (!context) {
+        context = {
+          loaded: false, pending: null, envelope: null, stale: false, startedAt: now(),
+          cacheUsed: false, connectionFenced: false, activeMap: null, activeMapPending: null
+        };
+        snapshotCacheContexts.set(state, context);
+      }
+      return context;
+    }
+
+    function markSnapshotContextStale(state) {
+      var context = state && typeof state === 'object' ? snapshotCacheContexts.get(state) : null;
+      if (!context) return;
+      context.stale = true;
+      context.envelope = null;
+      context.loaded = true;
+      context.pending = null;
+      context.activeMap = null;
+      context.activeMapPending = null;
+    }
+
     function clearCacheWriteRegistry(state) {
       cacheWriteRegistry = { generation: null, orders: Object.create(null) };
     }
@@ -350,35 +378,98 @@ globalThis.__ocStatusBundled = true;
     }
 
     function memoizedCacheEnvelope(state) {
-      var context = snapshotCacheContexts.get(state);
-      if (context) {
-        if (context.loaded) return Promise.resolve(context.envelope);
-        if (context.pending) return context.pending;
-      }
-      var pending = readCacheEnvelope(state).then(function (envelope) {
-        var current = snapshotCacheContexts.get(state);
-        if (current && current.pending === pending) {
-          if (envelope !== undefined) snapshotCacheContexts.set(state, { loaded: true, envelope: envelope });
-          else snapshotCacheContexts.delete(state);
+      var context = cacheContext(state);
+      if (!context || context.stale) return Promise.resolve(null);
+      if (context.loaded) return Promise.resolve(context.envelope);
+      if (context.pending) return context.pending;
+      var pending = readCacheEnvelope(state).then(async function (envelope) {
+        if (context.stale || context.pending !== pending) return null;
+        if (envelope === undefined) {
+          // Storage read failure: keep the intentional live-only fallback. The
+          // generation cannot be re-read reliably when the same storage call
+          // already failed, so do not turn this into CACHE_STALE.
+          context.loaded = true;
+          context.envelope = null;
+          context.pending = null;
+          return null;
         }
-        return envelope === undefined ? null : envelope;
+        // Fence cache misses too: a null or foreign-generation envelope can
+        // still hide a rotation that happened during the storage await. Only
+        // requests with a supported cache generation participate; a successful
+        // null read then proceeds live if the persisted generation still
+        // matches.
+        if (state.cache_generation && !await persistedGenerationMatches(state)) {
+          if (context.pending === pending) markSnapshotContextStale(state);
+          var staleError = new Error('Cache generation changed.');
+          staleError.code = 'CACHE_STALE';
+          throw staleError;
+        }
+        if (context.pending === pending) {
+          context.envelope = envelope;
+          context.loaded = true;
+          context.pending = null;
+        }
+        return context.stale ? null : envelope;
       }, function () {
-        var current = snapshotCacheContexts.get(state);
-        if (current && current.pending === pending) snapshotCacheContexts.delete(state);
+        if (context.pending === pending) {
+          context.loaded = true;
+          context.envelope = null;
+          context.pending = null;
+        }
         return null;
       });
-      snapshotCacheContexts.set(state, { loaded: false, pending: pending });
+      context.pending = pending;
       return pending;
     }
 
-    async function readSnapshotCache(state, name) {
-      if (!await persistedGenerationMatches(state)) {
-        clearSnapshotCacheContext(state);
-        return null;
-      }
+    async function readSnapshotCacheEntry(state, name) {
+      var context = cacheContext(state);
+      if (!context || context.stale) return null;
       var cache = await memoizedCacheEnvelope(state);
-      var entry = cache && cache.entries[name];
-      return entry && entry.expires > now() ? entry.value : null;
+      if (!cache) return null;
+      var entry = cache.entries[name];
+      // Expiry is always evaluated with the current clock, not the clock at
+      // envelope load time, so a long request cannot extend an entry's TTL.
+      if (!entry || entry.expires <= now()) return null;
+      context.cacheUsed = true;
+      return { value: entry.value, expires: entry.expires, written: entry.written };
+    }
+
+    async function readSnapshotCache(state, name) {
+      var entry = await readSnapshotCacheEntry(state, name);
+      return entry ? entry.value : null;
+    }
+
+    // Full active data and the active map are only reusable together when they
+    // came from one observed /session/active response.
+    async function readActiveSnapshotCache(state) {
+      var activeEntry = await readSnapshotCacheEntry(state, 'active');
+      if (!activeEntry) return null;
+      var mapEntry = await readSnapshotCacheEntry(state, 'active-map');
+      if (!mapEntry || mapEntry.written !== activeEntry.written || mapEntry.expires !== activeEntry.expires) return null;
+      var map = mapEntry.value;
+      if (!map || !Array.isArray(map.ids) || map.ids.length > 100 || !map.ids.every(sessionID) ||
+          map.ids.some(function (id, index) { return map.ids.indexOf(id) !== index; })) return null;
+      var active = activeEntry.value;
+      if (!active || !Array.isArray(active.sessions)) return null;
+      var ids = active.sessions.map(function (detail) {
+        return detail && detail.session && detail.session.id;
+      });
+      if (ids.length !== map.ids.length || ids.some(function (id, index) { return id !== map.ids[index]; })) return null;
+      var context = cacheContext(state);
+      if (context) context.activeMap = { ids: map.ids, expires: mapEntry.expires };
+      return activeEntry.value;
+    }
+
+    async function fenceSnapshotContext(state) {
+      var context = snapshotCacheContexts.get(state);
+      if (!context || (!context.cacheUsed && !context.connectionFenced)) return true;
+      if (context.stale) return false;
+      try {
+        if (await persistedGenerationMatches(state)) return true;
+      } catch (_) {}
+      markSnapshotContextStale(state);
+      return false;
     }
 
     async function persistedGenerationMatches(state) {
@@ -395,76 +486,219 @@ globalThis.__ocStatusBundled = true;
       } catch (_) { return false; }
     }
 
+    async function notificationGenerationMatches(state) {
+      // A generation-less legacy fallback has no cache generation to compare.
+      // Connection identity is still checked before every post.
+      if (!state.cache_generation) return true;
+      return persistedGenerationMatches(state);
+    }
+
+    // Configuration listing is not a source retry path. Distinguish a stale
+    // generation from a disconnected state so the caller can return the
+    // original live result, retry once, or ask the user to reset the cursor.
+    async function sessionListFreshness(state) {
+      try {
+        var raw = await storage.getItem(STATE_KEY);
+        var saved = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!isPlainObject(saved) || !saved.url || !saved.username || !saved.password || !saved.version) return 'disconnected';
+        if (saved.url !== state.url || saved.username !== state.username ||
+            saved.password !== state.password || saved.version !== state.version) return 'rotated';
+        if (!state.cache_generation) return saved.cache_generation ? 'rotated' : 'current';
+        if (saved.cache_generation) return saved.cache_generation === state.cache_generation ? 'current' : 'rotated';
+        var rawMeta = await storage.getItem(LEGACY_CACHE_META_KEY);
+        var meta = parseLegacyMeta(rawMeta);
+        return legacyMetaValid(meta, state) && meta.generation === state.cache_generation ? 'current' : 'rotated';
+      } catch (_) { return 'rotated'; }
+    }
+
+    function cacheEnvelopeParts(state) {
+      var header = JSON.stringify({
+        version: 1, generation: state.cache_generation, url: state.url, username: state.username
+      });
+      var prefix = header.slice(0, -1) + ',"entries":{';
+      var suffix = '}}';
+      return { prefix: prefix, suffix: suffix, base: serializedByteLength(prefix) + serializedByteLength(suffix) };
+    }
+
+    function sameCacheEntry(left, right) {
+      if (!left || !right) return false;
+      if (left.expires !== right.expires || left.written !== right.written) return false;
+      try { return JSON.stringify(left.value) === JSON.stringify(right.value); }
+      catch (_) { return false; }
+    }
+
+    function activePairUsable(entries) {
+      var active = entries.active;
+      var map = entries['active-map'];
+      return !!(active && map && active.written === map.written && active.expires === map.expires);
+    }
+
+    // A full active snapshot without a matching map cannot be reused, and an
+    // orphan would consume the cache budget until eviction. Keep the map alone
+    // (reply lookups still use it) and drop only the unusable full snapshot.
+    function dropUnpairedActive(entries) {
+      if (!entries.active || activePairUsable(entries)) return false;
+      delete entries.active;
+      return true;
+    }
+
+    function cacheCandidate(entry, current) {
+      var written = entry.writtenAt === undefined ? entry.observedAt : entry.writtenAt;
+      var expires = entry.expiresAt === undefined
+        ? written + Math.min(entry.ttl || SNAPSHOT_TTL_MS, MAX_CACHE_TTL_MS)
+        : entry.expiresAt;
+      if (expires <= current) return null;
+      return { expires: expires, written: written, value: entry.value };
+    }
+
+    function applyCacheEntries(parts, cached, entries, current, nextOrders, requestStartedAt) {
+      var result = cached ? Object.assign({}, cached.entries) : Object.create(null);
+      var changed = false;
+      Object.keys(result).forEach(function (name) {
+        if (result[name].expires <= current) delete result[name];
+      });
+      entries.forEach(function (entry) {
+        var previous = result[entry.name];
+        var candidate = cacheCandidate(entry, current);
+        if (!candidate) return;
+        var currentOrder = nextOrders[entry.name];
+        if (previous && previous.value && previous.value.updated !== undefined &&
+            candidate.value && candidate.value.updated !== undefined && previous.value.updated > candidate.value.updated) return;
+        if (currentOrder !== undefined && currentOrder > entry.order) return;
+        if (previous && previous.written > candidate.written) return;
+        if (previous && sameCacheEntry(previous, candidate)) {
+          nextOrders[entry.name] = entry.order;
+          return;
+        }
+        // Storage has no compare-and-swap. If a foreign entry was committed
+        // during this request's lifetime, treat it as a concurrent observation
+        // and only replace it when the value carries a strictly newer
+        // monotonic updated field. A foreign entry committed before this
+        // request started is older and may be replaced by this request's
+        // observation. The unobservable read-before-both-write window remains;
+        // see save below.
+        if (previous && currentOrder === undefined && previous.written >= requestStartedAt) {
+          var previousUpdated = previous.value && previous.value.updated;
+          var candidateUpdated = candidate.value && candidate.value.updated;
+          if (!(typeof previousUpdated === 'number' && Number.isFinite(previousUpdated) &&
+              typeof candidateUpdated === 'number' && Number.isFinite(candidateUpdated) &&
+              candidateUpdated > previousUpdated)) return;
+        }
+        // Reject an entry that could never fit on its own before considering
+        // eviction; it must not displace otherwise valid persisted entries.
+        var fragment = JSON.stringify(entry.name) + ':' + JSON.stringify(candidate);
+        if (parts.base + serializedByteLength(fragment) > MAX_CACHE_BYTES) return;
+        nextOrders[entry.name] = entry.order;
+        result[entry.name] = candidate;
+        changed = true;
+      });
+      if (dropUnpairedActive(result)) changed = true;
+      return { entries: result, changed: changed };
+    }
+
+    function buildBoundedCache(state, entries, incomingOrders) {
+      var parts = cacheEnvelopeParts(state);
+      var keys = Object.keys(entries);
+      var fragments = Object.create(null);
+      var sizes = Object.create(null);
+      var total = parts.base + (keys.length > 0 ? keys.length - 1 : 0);
+      keys.forEach(function (key) {
+        var fragment = JSON.stringify(key) + ':' + JSON.stringify(entries[key]);
+        fragments[key] = fragment;
+        sizes[key] = serializedByteLength(fragment);
+        total += sizes[key];
+      });
+      keys.sort(function (a, b) {
+        var aIncoming = Object.prototype.hasOwnProperty.call(incomingOrders, a);
+        var bIncoming = Object.prototype.hasOwnProperty.call(incomingOrders, b);
+        if (aIncoming !== bIncoming) return aIncoming ? 1 : -1;
+        return entries[a].written - entries[b].written ||
+          (aIncoming && incomingOrders[a] !== incomingOrders[b] ? incomingOrders[a] - incomingOrders[b] : 0) ||
+          (a < b ? -1 : a > b ? 1 : 0);
+      });
+      // Select eviction from per-entry byte sizes instead of re-serializing the
+      // whole envelope after every deletion.
+      while (keys.length && (keys.length > MAX_CACHE_ENTRIES || total > MAX_CACHE_BYTES)) {
+        var key = keys.shift();
+        total -= sizes[key] + (keys.length > 0 ? 1 : 0);
+        delete entries[key];
+        delete fragments[key];
+        delete sizes[key];
+      }
+      if (entries.active && !activePairUsable(entries)) {
+        total -= sizes.active + (keys.length > 1 ? 1 : 0);
+        keys = keys.filter(function (name) { return name !== 'active'; });
+        delete entries.active;
+        delete fragments.active;
+        delete sizes.active;
+      }
+      if (keys.length > MAX_CACHE_ENTRIES || total > MAX_CACHE_BYTES) return null;
+      var serialized = parts.prefix + keys.map(function (name) { return fragments[name]; }).join(',') + parts.suffix;
+      if (serializedByteLength(serialized) > MAX_CACHE_BYTES) return null;
+      return { entries: entries, serialized: serialized };
+    }
+
     function writeSnapshotCacheEntries(state, entries) {
-      if (!state.cache_generation) return Promise.resolve();
+      if (!state.cache_generation) return Promise.resolve(false);
+      var writeContext = cacheContext(state);
+      var requestStartedAt = writeContext ? writeContext.startedAt : now();
       var task = cacheWriteChain.then(async function () {
         try {
           if (!await persistedGenerationMatches(state)) {
-            clearSnapshotCacheContext(state);
-            return;
+            markSnapshotContextStale(state);
+            return false;
           }
           var nextOrders = cacheWriteRegistry.generation === state.cache_generation
             ? Object.assign(Object.create(null), cacheWriteRegistry.orders)
             : Object.create(null);
+          // This read is the last asynchronous step before the merge. Merge
+          // entries persisted by another service instance and recheck the
+          // generation as late as possible. Storage has no compare-and-swap:
+          // two writers can still both read before either setItem commits, and
+          // the later setItem wins. We cannot guarantee atomic cross-context
+          // ordering; the conservative merge above keeps a visible concurrent
+          // entry instead of replacing it.
           var cached = await readCacheEnvelope(state);
-          if (cached === undefined) return;
-          var cache = {
-            version: 1, generation: state.cache_generation, url: state.url, username: state.username,
-            entries: cached ? Object.assign({}, cached.entries) : {}
-          };
+          if (cached === undefined) return false;
           var current = now();
-          Object.keys(cache.entries).forEach(function (key) {
-            if (cache.entries[key].expires <= current) delete cache.entries[key];
-          });
-          entries.forEach(function (entry) {
-            var previous = cache.entries[entry.name];
-            var written = entry.writtenAt === undefined ? entry.observedAt : entry.writtenAt;
-            var currentOrder = nextOrders[entry.name];
-            if (previous && previous.value && previous.value.updated !== undefined &&
-                entry.value && entry.value.updated !== undefined && previous.value.updated > entry.value.updated) return;
-            if (currentOrder !== undefined && currentOrder > entry.order) return;
-            if (previous && previous.written > written) return;
-            var expires = entry.expiresAt === undefined
-              ? written + Math.min(entry.ttl || SNAPSHOT_TTL_MS, MAX_CACHE_TTL_MS)
-              : entry.expiresAt;
-            if (expires <= current) return;
-            nextOrders[entry.name] = entry.order;
-            cache.entries[entry.name] = { expires: expires, written: written, value: entry.value };
-          });
-          var serialized = JSON.stringify(cache);
-          var incoming = Object.create(null);
-          entries.forEach(function (entry) { incoming[entry.name] = entry.order; });
-          var orderedKeys = Object.keys(cache.entries).sort(function (a, b) {
-            var aIncoming = Object.prototype.hasOwnProperty.call(incoming, a);
-            var bIncoming = Object.prototype.hasOwnProperty.call(incoming, b);
-            if (aIncoming !== bIncoming) return aIncoming ? 1 : -1;
-            return cache.entries[a].written - cache.entries[b].written ||
-              (aIncoming && incoming[a] !== incoming[b] ? incoming[a] - incoming[b] : 0) ||
-              (a < b ? -1 : a > b ? 1 : 0);
-          });
-          while ((orderedKeys.length > MAX_CACHE_ENTRIES || serializedByteLength(serialized) > MAX_CACHE_BYTES) && orderedKeys.length) {
-            delete cache.entries[orderedKeys.shift()];
-            serialized = JSON.stringify(cache);
-          }
-          if (serializedByteLength(serialized) > MAX_CACHE_BYTES) return;
+          var parts = cacheEnvelopeParts(state);
+          var applied = applyCacheEntries(parts, cached, entries, current, nextOrders, requestStartedAt);
+          if (!applied.changed) return false;
+          var batchOrders = Object.create(null);
+          entries.forEach(function (entry) { batchOrders[entry.name] = entry.order; });
+          var built = buildBoundedCache(state, applied.entries, batchOrders);
+          if (!built) return false;
+          // Recheck after the awaited envelope read and merge, immediately
+          // before committing. Without this, a connection rotated during that
+          // read could overwrite a newer generation's cache and only remove its
+          // own write afterwards.
           if (!await persistedGenerationMatches(state)) {
-            clearSnapshotCacheContext(state);
-            return;
+            markSnapshotContextStale(state);
+            return false;
           }
-          await storage.setItem(SNAPSHOT_CACHE_KEY, serialized);
+          await storage.setItem(SNAPSHOT_CACHE_KEY, built.serialized);
           if (!await persistedGenerationMatches(state)) {
-            clearSnapshotCacheContext(state);
+            markSnapshotContextStale(state);
             var after = await readCacheEnvelope(state);
             if (after && after.generation === state.cache_generation) await storage.removeItem(SNAPSHOT_CACHE_KEY);
-            return;
+            return false;
           }
           var boundedOrders = Object.create(null);
-          Object.keys(cache.entries).forEach(function (name) {
+          Object.keys(built.entries).forEach(function (name) {
             if (nextOrders[name] !== undefined) boundedOrders[name] = nextOrders[name];
           });
           cacheWriteRegistry = { generation: state.cache_generation, orders: boundedOrders };
-          snapshotCacheContexts.set(state, { loaded: true, envelope: cache });
-        } catch (_) { clearSnapshotCacheContext(state); }
+          var context = cacheContext(state);
+          if (context && !context.stale) {
+            context.envelope = {
+              version: 1, generation: state.cache_generation, url: state.url, username: state.username,
+              entries: built.entries
+            };
+            context.loaded = true;
+            context.pending = null;
+          }
+          return true;
+        } catch (_) { return false; }
       });
       cacheWriteChain = task.catch(function () {});
       return task;
@@ -780,6 +1014,9 @@ globalThis.__ocStatusBundled = true;
         if (!fresh.reply_alerts || !notificationsSupported() ||
             fresh.url !== state.url || fresh.username !== state.username ||
             fresh.password !== state.password || fresh.version !== state.version) return;
+        // Cached replies may be part of the notification candidates. Do not
+        // post from a cache generation or connection that has since rotated.
+        if (!await notificationGenerationMatches(state)) return;
         var completed = [];
         entries.forEach(function (entry) {
           var alert = completedReplyAlert(entry);
@@ -828,6 +1065,7 @@ globalThis.__ocStatusBundled = true;
           if (!current.reply_alerts || !notificationsSupported() ||
               current.url !== state.url || current.username !== state.username ||
               current.password !== state.password || current.version !== state.version) break;
+          if (!await notificationGenerationMatches(state)) break;
           var token = createReplyRoute(unique[i].sessionId);
           var notification = {
             layout: {
@@ -1019,9 +1257,9 @@ globalThis.__ocStatusBundled = true;
       return all;
     }
 
-    async function chatRows(state, cursor, includeInfo, writeBatch, coalesceReads) {
+    async function chatRows(state, cursor, includeInfo, writeBatch, coalesceReads, bypassCache) {
       cursor = validateCursor(cursor);
-      var page = await sessionsPage(state, cursor, false, writeBatch, coalesceReads);
+      var page = await sessionsPage(state, cursor, !!bypassCache, writeBatch, coalesceReads);
       var sessions = [];
       page.data.forEach(function (item) {
         if (!validateListSession(item)) return;
@@ -1253,7 +1491,7 @@ globalThis.__ocStatusBundled = true;
       requireConnection(state);
       var key = connectionIdentity(state);
       {
-        var cached = await readSnapshotCache(state, 'active');
+        var cached = await readActiveSnapshotCache(state);
         if (cached && Array.isArray(cached.sessions) && Array.isArray(cached.attention) && Array.isArray(cached.roots) && Array.isArray(cached.attentionRoots) &&
             cached.sessions.length <= 100 && cached.attention.length === cached.sessions.length && cached.roots.length <= cached.sessions.length && cached.attentionRoots.length <= cached.roots.length) {
           try {
@@ -1299,9 +1537,14 @@ globalThis.__ocStatusBundled = true;
             }),
             attention: snapshot.attention, roots: snapshot.roots, attentionRoots: snapshot.attentionRoots
           };
-          writeSnapshotCache(state, 'active', packed, undefined, cacheBatch);
+          // Both entries describe the same /session/active reading. Sharing the
+          // observation time keeps their absolute TTLs tied and makes a slow
+          // scan drop both instead of leaving a full snapshot without its map.
+          var observedAt = snapshot.activeMapObservedAt;
+          var timing = { observedAt: observedAt, writtenAt: observedAt, expiresAt: observedAt + SNAPSHOT_TTL_MS };
+          writeSnapshotCache(state, 'active', packed, SNAPSHOT_TTL_MS, cacheBatch, timing);
           writeSnapshotCache(state, 'active-map', { ids: snapshot.sessions.map(function (detail) { return detail.session.id; }) },
-            SNAPSHOT_TTL_MS, cacheBatch, { writtenAt: snapshot.activeMapObservedAt, expiresAt: snapshot.activeMapObservedAt + SNAPSHOT_TTL_MS });
+            SNAPSHOT_TTL_MS, cacheBatch, timing);
           await flushSnapshotCacheBatch(state, cacheBatch);
         }
         return snapshot;
@@ -1427,11 +1670,29 @@ globalThis.__ocStatusBundled = true;
     }
 
     async function sourceActiveMap(state) {
-      var cached = await readSnapshotCache(state, 'active-map');
-      if (cached && Array.isArray(cached.ids) && cached.ids.length <= 100 && cached.ids.every(sessionID) &&
-          cached.ids.every(function (id, index) { return cached.ids.indexOf(id) === index; })) return cached.ids;
+      var context = cacheContext(state);
+      var current = now();
+      if (context && context.activeMap && context.activeMap.expires > current) return context.activeMap.ids;
+      if (context && context.activeMapPending) {
+        var sharedPending = await context.activeMapPending;
+        return sharedPending.ids;
+      }
+      var cached = await readSnapshotCacheEntry(state, 'active-map');
+      if (cached) {
+        var cachedMap = cached.value;
+        if (cachedMap && Array.isArray(cachedMap.ids) && cachedMap.ids.length <= 100 && cachedMap.ids.every(sessionID) &&
+            cachedMap.ids.every(function (id, index) { return cachedMap.ids.indexOf(id) === index; }) &&
+            cached.expires > now()) {
+          if (context) context.activeMap = { ids: cachedMap.ids, expires: cached.expires };
+          return cachedMap.ids;
+        }
+      }
       var key = connectionIdentity(state);
-      if (sourceActiveMapInFlight[key]) return sourceActiveMapInFlight[key];
+      if (sourceActiveMapInFlight[key]) {
+        var shared = await sourceActiveMapInFlight[key];
+        if (context && shared.expires > now()) context.activeMap = shared;
+        return shared.ids;
+      }
       var pending = (async function () {
         var response = await sourceRead(state, '/session/active', true);
         var map = response && response.data;
@@ -1441,14 +1702,22 @@ globalThis.__ocStatusBundled = true;
           if (!sessionID(id) || !isPlainObject(map[id]) || map[id].type !== 'running') throw makeError('PLUGIN_UNAVAILABLE', 'OpenCode returned invalid active session data.');
         });
         var observedAt = now();
+        var expires = observedAt + SNAPSHOT_TTL_MS;
         await writeSnapshotCache(state, 'active-map', { ids: ids }, SNAPSHOT_TTL_MS, null, {
-          writtenAt: observedAt, expiresAt: observedAt + SNAPSHOT_TTL_MS
+          observedAt: observedAt, writtenAt: observedAt, expiresAt: expires
         });
-        return ids;
+        return { ids: ids, expires: expires };
       })();
       sourceActiveMapInFlight[key] = pending;
-      try { return await pending; }
-      finally { if (sourceActiveMapInFlight[key] === pending) delete sourceActiveMapInFlight[key]; }
+      if (context) context.activeMapPending = pending;
+      try {
+        var result = await pending;
+        if (context && result.expires > now()) context.activeMap = result;
+        return result.ids;
+      } finally {
+        if (sourceActiveMapInFlight[key] === pending) delete sourceActiveMapInFlight[key];
+        if (context && context.activeMapPending === pending) context.activeMapPending = null;
+      }
     }
 
     async function sourceAssistantReply(state, id, session, writeBatch) {
@@ -1464,7 +1733,10 @@ globalThis.__ocStatusBundled = true;
           if (activeIDs.indexOf(id) === -1) {
             return { message: { id: cached.id, time: { created: cached.created, completed: cached.completed }, finish: cached.finish, error: cached.failed ? {} : undefined }, text: cached.text, newestID: cached.id };
           }
-        } catch (_) { /* failure must refresh rather than serve cache */ }
+        } catch (activeError) {
+          if (activeError && activeError.code === 'CACHE_STALE') throw activeError;
+          /* failure must refresh rather than serve cache */
+        }
       }
       var reply = await latestAssistantReply(state, id, true);
       if (reply && reply.newestID === reply.message.id && typeof reply.message.time.completed === 'number' && Number.isFinite(reply.message.time.completed) && reply.message.time.completed >= 0 && !reply.message.error && reply.message.finish !== 'error' &&
@@ -1572,7 +1844,15 @@ globalThis.__ocStatusBundled = true;
         throw err;
       }
       await flushSnapshotCacheBatch(state, writeBatch);
-      if (state.reply_alerts && notificationsSupported()) await processReplyAlerts(state, entries);
+      if (state.reply_alerts && notificationsSupported()) {
+        var context = snapshotCacheContexts.get(state);
+        // If cached reply data contributed to these candidates, fence before
+        // posting. A failed fence skips alerts and lets the source retry from
+        // the current persisted generation instead of notifying old data.
+        if (!context || !context.cacheUsed || await fenceSnapshotContext(state)) {
+          await processReplyAlerts(state, entries);
+        }
+      }
       return { validUntilMs: now() + 60000, instances: entries.map(function (entry) { return entry.instance; }) };
     }
 
@@ -2464,8 +2744,34 @@ globalThis.__ocStatusBundled = true;
 
       if (type === 'list') {
         requireConnection(state);
-        var list = await chatRows(state, input.cursor);
-        return { sessions: list.sessions, next_cursor: list.next_cursor };
+        var listCursorProvided = typeof input.cursor === 'string' && input.cursor.length > 0;
+        var listState = state;
+        var list;
+        var listResetError = function () {
+          return makeError('PLUGIN_UNAVAILABLE', 'Sessions changed while loading. Refresh and retry.');
+        };
+        for (var listAttempt = 0; listAttempt < 2; listAttempt += 1) {
+          try {
+            list = await chatRows(listState, input.cursor, false, undefined, false, listAttempt > 0);
+          } catch (listError) {
+            if (!listError || listError.code !== 'CACHE_STALE') throw listError;
+            if (listAttempt > 0 || listCursorProvided) throw listResetError();
+            listState = await load();
+            requireConnection(listState);
+            continue;
+          }
+          var listFreshness = await sessionListFreshness(listState);
+          if (listFreshness === 'current') {
+            return { sessions: list.sessions, next_cursor: list.next_cursor };
+          }
+          if (listFreshness === 'disconnected') {
+            throw makeError('AUTH_REQUIRED', 'Connect to an OpenCode V2 server first.');
+          }
+          if (listCursorProvided || listAttempt > 0) throw listResetError();
+          listState = await load();
+          requireConnection(listState);
+        }
+        throw listResetError();
       }
 
       if (type === 'projects') {
@@ -2571,11 +2877,7 @@ globalThis.__ocStatusBundled = true;
       throw makeError('INVALID_REQUEST', 'Unsupported configuration request.');
     }
 
-    async function source(input) {
-      if (!input || typeof input.category !== 'string' || typeof input.item !== 'string') {
-        throw makeError('INVALID_REQUEST', 'Unsupported source request.');
-      }
-      var state = await sourceCacheState(await load());
+    async function sourceRequest(input, state) {
       if (input.category === 'agent' && input.item === 'configured') {
         var name = state.mode === 'new_chat' ? DEFAULT_TITLE :
           (state.selected ? (state.nicknames[state.selected.session_id] || state.selected.title) : DEFAULT_TITLE);
@@ -2641,7 +2943,13 @@ globalThis.__ocStatusBundled = true;
         requireConnection(state);
         var replyID = state.mode === 'default_chat' && state.selected && sessionID(state.selected.session_id) ? state.selected.session_id :
           (sessionID(state.lastSessionID) ? state.lastSessionID : null);
-        return { validUntilMs: now() + 20000, instances: replyID ? await replyInstances(state, replyID) : [] };
+        var replyResult = replyID ? await replyInstances(state, replyID) : [];
+        // A direct reply can be noncacheable (incomplete, failed, or textless)
+        // yet still be read from the old connection. Fence this path even when
+        // no cache entry was used.
+        var replyContext = cacheContext(state);
+        if (replyID && replyContext) replyContext.connectionFenced = true;
+        return { validUntilMs: now() + 20000, instances: replyResult };
       }
       if (input.category === 'opencode' && input.item === 'replies') {
         requireConnection(state);
@@ -2684,6 +2992,38 @@ globalThis.__ocStatusBundled = true;
         return { validUntilMs: now() + 20000, instances: await questionInstances(state) };
       }
       throw makeError('INVALID_REQUEST', 'Unsupported source request.');
+    }
+
+    async function source(input) {
+      if (!input || typeof input.category !== 'string' || typeof input.item !== 'string') {
+        throw makeError('INVALID_REQUEST', 'Unsupported source request.');
+      }
+      for (var attempt = 0; attempt < 2; attempt += 1) {
+        var state = await sourceCacheState(await load());
+        var context = cacheContext(state);
+        var result;
+        try {
+          result = await sourceRequest(input, state);
+        } catch (error) {
+          if (error && error.code === 'CACHE_STALE') continue;
+          throw error;
+        }
+        if (!context) return result;
+        // A cold write can reject after a rotation without using a cache
+        // entry. Consume that stale marker before returning a live result from
+        // the old state; retry from fresh persisted state.
+        if (context.stale) continue;
+        if (!context.cacheUsed && !context.connectionFenced) return result;
+        // Final fence: all storage awaits inside the request are complete. If
+        // cache-derived or direct-reply data was returned but the persisted
+        // generation, credentials, or connection changed, discard it and retry
+        // once from the current persisted state. If the retry is also stale,
+        // fail closed rather than return data from an obsolete connection. The
+        // fence is itself a storage read, so it cannot be atomic with the
+        // return; it closes every rotation observable before this point.
+        if (await fenceSnapshotContext(state)) return result;
+      }
+      throw makeError('PLUGIN_UNAVAILABLE', 'Connection changed while reading cached data. Refresh and retry.');
     }
 
     function makeMessageID() {

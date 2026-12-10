@@ -266,12 +266,18 @@ static uint32_t oc_inbox_capacity(void) {
   return (uint32_t)APP_MESSAGE_INBOX_SIZE;
 }
 
+static bool oc_reply_transfer_complete(int expected, int next) {
+  return expected > 0 && next == expected;
+}
+
+static bool oc_reply_chunk_accepts(int expected, int next, int index) {
+  return expected > 0 && index >= 0 && index < expected && index == next;
+}
+
 #ifndef OC_STATUS_ANIMATION_TEST
 
 #include <pebble.h>
-#ifndef PBL_PLATFORM_APLITE
 #include "list-protocol.h"
-#endif
 
 typedef struct {
   char id[SESSION_ID_LEN];
@@ -293,6 +299,7 @@ static Session s_sessions[MAX_SESSIONS];
 static Session s_incoming[MAX_SESSIONS];
 static int s_session_count;
 static int s_incoming_count;
+static OcLegacyListState s_legacy_list;
 #ifndef PBL_PLATFORM_APLITE
 static OcListProtocolState s_list_v2;
 #endif
@@ -2149,7 +2156,7 @@ static void handle_send_result(DictionaryIterator *iter) {
 }
 #endif
 
-static void append_reply_chunk(const char *chunk) {
+static __attribute__((noinline)) void append_reply_chunk(const char *chunk) {
   if (!chunk || !chunk[0]) return;
   size_t len = strlen(chunk);
   if (s_reply_len + len + 1 >= sizeof(s_reply_buffer)) {
@@ -2181,6 +2188,7 @@ static void append_question_description(const char *chunk) {
 
 static void handle_list_begin(DictionaryIterator *iter) {
   s_incoming_count = 0;
+  oc_legacy_list_begin(&s_legacy_list, tuple_int(iter, MESSAGE_KEY_count, -1));
 #ifndef PBL_PLATFORM_APLITE
   oc_list_protocol_reset(&s_list_v2);
 #endif
@@ -2192,12 +2200,27 @@ static void handle_list_begin(DictionaryIterator *iter) {
   }
 }
 
-static void handle_list_session(DictionaryIterator *iter) {
+static __attribute__((noinline)) void handle_list_session(DictionaryIterator *iter) {
   int index = tuple_int(iter, MESSAGE_KEY_index, -1);
-  if (index < 0 || index >= MAX_SESSIONS) return;
+  int row = oc_legacy_list_row(&s_legacy_list, index);
+  if (row == OC_LEGACY_ROW_INVALID) {
+    oc_legacy_list_reset(&s_legacy_list);
+    s_incoming_count = 0;
+    return;
+  }
+  // Keep the first frame for each index. A delayed duplicate cannot overwrite a newer row or
+  // stand in for a missing one; the coverage mask still requires every declared index.
+  if (row == OC_LEGACY_ROW_DUPLICATE) return;
+  const char *id = tuple_string(iter, MESSAGE_KEY_session_id, "");
+  if (!id[0]) {
+    // A blank row would look like a real session after commit. Invalidate this list and keep
+    // the previous complete rows visible.
+    oc_legacy_list_reset(&s_legacy_list);
+    s_incoming_count = 0;
+    return;
+  }
   Session *session = &s_incoming[index];
-  copy_clean(session->id, sizeof(session->id),
-             tuple_string(iter, MESSAGE_KEY_session_id, ""), true);
+  copy_clean(session->id, sizeof(session->id), id, true);
   copy_clean(session->name, sizeof(session->name),
              tuple_string(iter, MESSAGE_KEY_session_name, "Untitled"), true);
   session->flags = (uint8_t)tuple_int(iter, MESSAGE_KEY_session_flags, 0);
@@ -2265,6 +2288,7 @@ static void commit_incoming_list(const char *status) {
 
 #ifndef PBL_PLATFORM_APLITE
 static void handle_list_v2(DictionaryIterator *iter) {
+  oc_legacy_list_reset(&s_legacy_list);
   int snapshot, sequence, frames, expected;
   if (!tuple_packed_int(iter, MESSAGE_KEY_list_snapshot, &snapshot) || snapshot <= 0 ||
       !tuple_packed_int(iter, MESSAGE_KEY_list_sequence, &sequence) ||
@@ -2403,7 +2427,15 @@ static void app_focus_did_change(bool in_focus) {
   app_focus_changed(in_focus);
 }
 
-static void handle_list_end(DictionaryIterator *iter) {
+static __attribute__((noinline)) void handle_list_end(DictionaryIterator *iter) {
+  if (!oc_legacy_list_complete(&s_legacy_list)) {
+    // A dropped, stale, or out-of-range legacy row never replaces the visible list.
+    oc_legacy_list_reset(&s_legacy_list);
+    s_incoming_count = 0;
+    return;
+  }
+  s_incoming_count = s_legacy_list.expected;
+  oc_legacy_list_reset(&s_legacy_list);
   commit_incoming_list(tuple_string(iter, MESSAGE_KEY_status_text, NULL));
 }
 
@@ -2514,10 +2546,13 @@ static void spinner_tick(void *data) {
   s_spin_timer = app_timer_register(SPINNER_INTERVAL_MS, spinner_tick, NULL);
 }
 
-static void handle_detail(DictionaryIterator *iter) {
+static __attribute__((noinline)) void handle_detail(DictionaryIterator *iter) {
   if (!s_detail_open || !detail_matches(iter)) return;
   int kind = tuple_int(iter, MESSAGE_KEY_detail_kind, 0);
   const char *title = tuple_string(iter, MESSAGE_KEY_detail_title, "Session");
+  // Any new detail envelope replaces an unfinished reply transfer. Late chunks or a stale end
+  // from the old transfer must not display text or mark the wrong message read.
+  s_reply_expected = 0;
 
   if (kind == DETAIL_QUESTION) {
     s_detail_message_id[0] = '\0';
@@ -2599,15 +2634,13 @@ static void handle_detail(DictionaryIterator *iter) {
   }
 }
 
-static void handle_reply_chunk(DictionaryIterator *iter) {
+static __attribute__((noinline)) void handle_reply_chunk(DictionaryIterator *iter) {
   if (!s_detail_open || s_detail_mode != DETAIL_REPLY || !detail_matches(iter)) return;
   int index = tuple_int(iter, MESSAGE_KEY_reply_index, -1);
   const char *chunk = tuple_string(iter, MESSAGE_KEY_reply_chunk, NULL);
-  if (!chunk || index < 0) return;
-  if (index == s_reply_next) {
-    append_reply_chunk(chunk);
-    s_reply_next++;
-  }
+  if (!chunk || !oc_reply_chunk_accepts(s_reply_expected, s_reply_next, index)) return;
+  append_reply_chunk(chunk);
+  s_reply_next++;
 }
 
 static void request_mark_read(void) {
@@ -2620,8 +2653,20 @@ static void request_mark_read(void) {
   app_message_outbox_send();
 }
 
-static void handle_reply_end(DictionaryIterator *iter) {
-  if (!s_detail_open || s_detail_mode != DETAIL_REPLY || !detail_matches(iter)) return;
+static __attribute__((noinline)) void handle_reply_end(DictionaryIterator *iter) {
+  if (!s_detail_open || s_detail_mode != DETAIL_REPLY || !detail_matches(iter) ||
+      s_reply_expected <= 0) return;
+  // AppMessage can drop an individual chunk while later frames still arrive. Never show a
+  // partial reply and never mark the message read unless the declared transfer is complete.
+  if (!oc_reply_transfer_complete(s_reply_expected, s_reply_next)) {
+    s_reply_expected = 0;
+    s_reply_next = 0;
+    s_reply_buffer[0] = '\0';
+    detail_error("Reply incomplete");
+    return;
+  }
+  s_reply_expected = 0;
+  s_reply_next = 0;
   show_reply_text(s_reply_buffer);
   request_mark_read();
 }
@@ -2677,7 +2722,7 @@ static void handle_question_end(DictionaryIterator *iter) {
 #endif
 }
 
-static void handle_result(DictionaryIterator *iter) {
+static __attribute__((noinline)) void handle_result(DictionaryIterator *iter) {
   int ok = tuple_int(iter, MESSAGE_KEY_result_ok, 0);
   const char *text = tuple_string(iter, MESSAGE_KEY_result_text, "");
   if (!s_detail_open || !s_detail_header || !detail_matches(iter)) return;

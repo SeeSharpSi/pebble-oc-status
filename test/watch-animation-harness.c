@@ -165,6 +165,21 @@ static void test_subagent_count_and_layout(void) {
   assert(oc_group_count_x(3, icon_x) + GROUP_COUNT_WIDTH + GROUP_COUNT_GAP == icon_x);
 }
 
+static void test_reply_transfer_completion(void) {
+  assert(oc_reply_transfer_complete(1, 1));
+  assert(oc_reply_transfer_complete(11, 11));
+  assert(!oc_reply_transfer_complete(11, 10));
+  assert(!oc_reply_transfer_complete(11, 12));
+  assert(!oc_reply_transfer_complete(0, 0));
+  assert(oc_reply_chunk_accepts(3, 0, 0));
+  assert(oc_reply_chunk_accepts(3, 2, 2));
+  assert(!oc_reply_chunk_accepts(3, 0, 1));
+  assert(!oc_reply_chunk_accepts(3, 1, 0));
+  assert(!oc_reply_chunk_accepts(3, 3, 3));
+  assert(!oc_reply_chunk_accepts(3, 0, -1));
+  assert(!oc_reply_chunk_accepts(0, 0, 0));
+}
+
 int main(void) {
   test_spinner_transitions();
   test_visible_ranges_and_flags();
@@ -173,6 +188,7 @@ int main(void) {
   test_capability_values();
   test_open_reply_startup_hello_and_retry_exhaustion();
   test_subagent_count_and_layout();
+  test_reply_transfer_completion();
   puts("watch animation harness passed");
   return 0;
 }

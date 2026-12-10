@@ -15,6 +15,55 @@ typedef struct {
   bool active;
 } OcListProtocolState;
 
+// Legacy frames are not sequenced. Track which declared row indexes arrived so a dropped,
+// duplicated late, or out-of-range row can never commit a partial or stale replacement list.
+typedef struct {
+  uint32_t seen;
+  uint8_t expected;
+  bool active;
+} OcLegacyListState;
+
+#define OC_LEGACY_LIST_MAX_ROWS 20
+#define OC_LEGACY_ROW_INVALID 0
+#define OC_LEGACY_ROW_NEW 1
+#define OC_LEGACY_ROW_DUPLICATE 2
+
+static __attribute__((noinline)) void oc_legacy_list_reset(OcLegacyListState *state) {
+  if (!state) return;
+  state->seen = 0;
+  state->expected = 0;
+  state->active = false;
+}
+
+static bool oc_legacy_list_begin(OcLegacyListState *state, int expected) {
+  if (!state || expected < 0 || expected > OC_LEGACY_LIST_MAX_ROWS) {
+    oc_legacy_list_reset(state);
+    return false;
+  }
+  state->seen = 0;
+  state->expected = (uint8_t)expected;
+  state->active = true;
+  return true;
+}
+
+static int oc_legacy_list_row(OcLegacyListState *state, int index) {
+  if (!state || !state->active || index < 0 || index >= state->expected) {
+    return OC_LEGACY_ROW_INVALID;
+  }
+  uint32_t bit = (uint32_t)1u << index;
+  if (state->seen & bit) return OC_LEGACY_ROW_DUPLICATE;
+  state->seen |= bit;
+  return OC_LEGACY_ROW_NEW;
+}
+
+static bool oc_legacy_list_complete(const OcLegacyListState *state) {
+  if (!state || !state->active) return false;
+  uint32_t mask = ((uint32_t)1u << state->expected) - 1u;
+  return (state->seen & mask) == mask;
+}
+
+#ifndef PBL_PLATFORM_APLITE
+
 typedef struct {
   const char *id;
   const char *name;
@@ -115,5 +164,6 @@ static bool oc_list_protocol_finish(OcListProtocolState *state) {
   state->active = false;
   return true;
 }
+#endif
 
 #endif
