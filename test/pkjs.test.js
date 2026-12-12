@@ -2114,6 +2114,24 @@ test('replies source is subscribed and cached replies survive an empty refresh',
   );
 });
 
+test('an exhausted reply search explains the limit even for the default session', async () => {
+  const h = harness();
+  h.setReplies({ instances: [{
+    instanceId: 'ses_a',
+    properties: {
+      session_id: { longText: { text: 'ses_a' } },
+      is_default: { boolean: { value: true } },
+      status: { longText: { text: 'Reply unavailable' } }
+    }
+  }] });
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: 'ses_a' });
+  await new Promise(resolve => setImmediate(resolve));
+  const messages = h.takeSent();
+  assert.ok(messages.some(m => m.detail_status === 'Reply unavailable' && /latest 20/.test(m.detail_text)));
+  assert.equal(messages.some(m => m.detail_status === 'No reply'), false);
+});
+
 test('a cached entry without text is refreshed before showing no reply', async () => {
   const h = harness();
   h.fire('opencode', 'replies', {

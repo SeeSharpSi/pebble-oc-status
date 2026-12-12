@@ -1991,6 +1991,9 @@ function applyReply(envelope, fromDetail, readRevision, expectedSessionId) {
 // ---------------------------------------------------------------- detail replies
 
 function noReplyMessage(sessionId) {
+  if (state.replies[sessionId] && state.replies[sessionId].status === 'Reply unavailable') {
+    return 'No text in the latest 20 assistant messages. Check earlier replies in OpenCode.';
+  }
   if (state.replies[sessionId]) {
     return 'No latest reply is available yet.';
   }
@@ -2208,6 +2211,8 @@ function refreshReplyForDetail(sessionId) {
     if (fresh && fresh.hasText) {
       maybeUpdateOpenReply(fresh);
       if (focused) refreshFocusedReply(sessionId, false);
+    } else if (fresh && fresh.status === 'Reply unavailable') {
+      sendMessageDetail(sessionId, nameFor(sessionId), fresh.status, noReplyMessage(sessionId), 'reply');
     } else if (focused) {
       refreshFocusedReply(sessionId, true);
     } else if (!entry || !entry.hasText) {
