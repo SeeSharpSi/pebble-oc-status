@@ -393,6 +393,157 @@ function permissionRow(sessionId, title, requestId, action, resources, message =
   };
 }
 
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('opening optional and oversized questions never submits or presents partial options', async () => {
+  const options = Array.from({ length: 25 }, (_, i) => ({ label: String(i), value: String(i) }));
+  for (const field of [
+    { type: 'string', required: false },
+    { type: 'string', options },
+    { type: 'multiselect', options: options.slice(1), minItems: 24 }
+  ]) {
+    const h = harness();
+    h.fire('opencode', 'question', { instances: [question('ses_q', 'frm_q', [{ key: 'x', ...field }])] });
+    h.watch({ detail_req: 1, session_id: 'ses_q' });
+    await settle();
+    const frames = h.takeSent();
+    assert.ok(frames.some(m => m.detail_status === 'Desktop only'));
+    assert.ok(!frames.some(m => m.choice_index !== undefined));
+    assert.equal(h.actions.length, 0);
+  }
+});
+
+test('a lost question choice discards the entire tail and a reopen sends a complete group', () => {
+  const h = harness({ deferAcks: true });
+  h.fire('opencode', 'question', { instances: [question('ses_q', 'frm_q', [{ key: 'x', type: 'boolean' }])] });
+  h.ackAll();
+  h.takeSent();
+  h.watch({ detail_req: 1, session_id: 'ses_q' });
+  assert.equal(h.takeSent().at(-1).detail_kind, 2);
+  h.ackNext();
+  assert.equal(h.takeSent()[0].choice_index, 0);
+  h.ackNext({ code: 'NACK' });
+  h.runTimerWithDelay(250);
+  h.ackAll();
+  const failed = h.takeSent();
+  assert.ok(failed.some(m => /interrupted/.test(m.detail_text)));
+  assert.ok(!failed.some(m => m.question_end || m.choice_index !== undefined));
+  h.watch({ detail_req: 1, session_id: 'ses_q' });
+  h.ackAll();
+  const frames = h.takeSent();
+  assert.deepEqual(frames.filter(m => m.choice_label).map(m => m.choice_label), ['Yes', 'No']);
+  assert.equal(frames.at(-1).question_count, 2);
+});
+
+function permissionHarness(ids, resources = ['file'], message = '') {
+  const h = harness();
+  h.setPermission({ instances: ids.map(id => permissionRow(id, 'Project', 'perm_' + id, 'read', resources, message)) });
+  h.fire('opencode', 'chat_status', {
+    instances: ids.map(id => chatStatusRow(id, 'Project', { reason: 'Permission', permissionCount: 1 }))
+  });
+  return h;
+}
+
+test('permission decisions require a displayed request and explicit numeric choice', async () => {
+  const h = permissionHarness(['ses_a']);
+  h.watch({ detail_req: 1, session_id: 'ses_a' });
+  await settle();
+  const decision = { permission_decision: 1, session_id: 'ses_a', permission_request_id: 'perm_ses_a' };
+  h.watch(decision);
+  for (const choice of [null, '0', 2, false]) h.watch({ ...decision, permission_choice: choice });
+  h.watch({ ...decision, permission_choice: 0, permission_request_id: 'perm_stale' });
+  await settle();
+  assert.equal(h.actions.length, 0);
+  assert.equal(h.takeSent().filter(m => m.result_ok === 0).length, 6);
+});
+
+test('permission frames respect UTF-8 inbox size and cannot authorize a fallback', async () => {
+  const h = permissionHarness(['ses_a'], ['界'.repeat(106)], '界'.repeat(85));
+  h.watch({ detail_req: 1, session_id: 'ses_a', inbox_size: 512 });
+  await settle();
+  const frame = h.takeSent().find(m => m.detail_kind);
+  assert.equal(frame.detail_kind, 3);
+  assert.ok(dictionaryBytes(frame) <= 512);
+  h.watch({ permission_decision: 1, session_id: 'ses_a', permission_request_id: 'perm_ses_a', permission_choice: 0 });
+  await settle();
+  assert.equal(h.actions.length, 0);
+});
+
+test('pending permissions block duplicates but allow another session to decide', async () => {
+  const h = permissionHarness(['ses_a', 'ses_b']);
+  const releases = [];
+  h.Pebble.invokeAction = request => {
+    h.actions.push(request);
+    return new Promise(resolve => releases.push(resolve));
+  };
+  for (const id of ['ses_a', 'ses_b']) {
+    h.watch({ detail_req: 1, session_id: id });
+    await settle();
+    assert.ok(h.takeSent().some(m => m.permission_request_id === 'perm_' + id));
+    const decision = { permission_decision: 1, session_id: id, permission_request_id: 'perm_' + id, permission_choice: 1 };
+    h.watch(decision);
+    if (id === 'ses_a') h.watch(decision);
+    await settle();
+  }
+  assert.deepEqual(h.actions.map(a => a.args.session_id), ['ses_a', 'ses_b']);
+  releases.forEach(resolve => resolve({}));
+  await settle();
+  assert.deepEqual(h.takeSent().filter(m => m.result_ok).map(m => m.session_id), ['ses_b']);
+});
+
+test('a delayed prompt receipt never marks a newer unseen reply viewed', async () => {
+  const h = harness();
+  let release;
+  h.Pebble.invokeAction = () => new Promise(resolve => { release = resolve; });
+  h.fire('opencode', 'replies', { instances: [replyRow('ses_a', 'Project', 'msg_old', 'Old')] });
+  h.watch({ detail_req: 1, session_id: 'ses_a' });
+  h.watch({ send_prompt_begin: 1, session_id: 'ses_a', send_prompt_count: 1 });
+  h.watch({ send_prompt_index: 0, send_prompt_chunk: 'Hello' });
+  h.watch({ send_prompt_end: 1 });
+  await settle();
+  h.watch({ detail_close: 1, session_id: 'ses_a' });
+  h.fire('opencode', 'replies', { instances: [replyRow('ses_a', 'Project', 'msg_new', 'New')] });
+  release({});
+  await settle();
+  h.fire('opencode', 'chat_status', { instances: [
+    chatStatusRow('ses_a', 'Project', { reason: 'Unread', unread: true, messageId: 'msg_new' })
+  ] });
+  assert.ok(h.sessionMessages(h.takeSent())[0].flags & 8);
+});
+
+test('twenty simultaneous completions persist history in at most two writes', () => {
+  const h = harness();
+  h.fire('opencode', 'active_session', { instances: Array.from({ length: 20 }, (_, i) => session('ses_' + i, 'Project')) });
+  const before = h.writeCount;
+  h.fire('opencode', 'active_session', { instances: [] });
+  assert.ok(h.writeCount - before <= 2);
+  assert.equal(Object.keys(JSON.parse(h.storage.get('ocstatus.unviewed.v1'))).length, 20);
+});
+
+test('auto-read batches successful changes and flushes while another action stalls', async () => {
+  const h = harness({ now: 1800000000000, storage: { 'ocstatus.settings.v1': '{"mark_read_after":900}' } });
+  let release;
+  h.Pebble.invokeAction = request => {
+    h.actions.push(request);
+    if (request.args.session_id === 'ses_0') return new Promise(resolve => { release = resolve; });
+    if (request.args.session_id === 'ses_1') return Promise.reject(new Error('offline'));
+    return Promise.resolve({});
+  };
+  h.takeSent();
+  h.fire('opencode', 'chat_status', { instances: Array.from({ length: 20 }, (_, i) =>
+    chatStatusRow('ses_' + i, 'Project', { reason: 'Unread', unread: true, messageId: 'msg_' + i })) });
+  await settle();
+  assert.equal(h.actions.length, 20);
+  assert.ok(h.runTimerWithDelay(500));
+  const frames = h.takeSent();
+  assert.equal(frames.filter(m => m.list_begin).length, 2);
+  assert.equal(h.sessionMessages(frames).filter(row => row.flags & 8).length, 2);
+  release({});
+  await settle();
+  assert.deepEqual(h.sessionMessages(h.takeSent()).filter(row => row.flags & 8).map(row => row.id), ['ses_1']);
+  assert.ok(h.writeCount <= 3);
+});
+
 test('sessions merge chats and active runs with the right status indicators', () => {
   const h = harness();
   h.takeSent();
@@ -2823,7 +2974,13 @@ test('bundled UUID is selected for sources, reads, and actions', async () => {
   assert.ok(h.subscriptions.length > 0);
   assert.ok(h.subscriptions.every((entry) => entry.plugin === BUNDLED_OPENCODE_UUID));
 
+  h.setPermission({ instances: [permissionRow('ses_bundled', 'Test', 'perm_1', 'read', ['file'])] });
+  h.fire('opencode', 'chat_status', {
+    instances: [chatStatusRow('ses_bundled', 'Test', { permissionCount: 1 })]
+  });
   h.watch({ detail_req: 1, session_id: 'ses_bundled' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h.takeSent().some(m => m.permission_request_id === 'perm_1'));
   assert.ok(h.reads.length > 0);
   assert.ok(h.reads.every((request) => request.plugin === BUNDLED_OPENCODE_UUID));
 

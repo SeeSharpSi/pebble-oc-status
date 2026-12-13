@@ -178,6 +178,11 @@ static void test_reply_transfer_completion(void) {
   assert(!oc_reply_chunk_accepts(3, 3, 3));
   assert(!oc_reply_chunk_accepts(3, 0, -1));
   assert(!oc_reply_chunk_accepts(0, 0, 0));
+  assert(oc_question_complete(24, 24, 24, 3, 3));
+  assert(!oc_question_complete(25, 25, 25, 0, 0));
+  assert(!oc_question_complete(3, 2, 3, 0, 0));
+  assert(!oc_question_complete(3, 3, 2, 0, 0));
+  assert(!oc_question_complete(3, 3, 3, 2, 1));
 }
 
 int main(void) {

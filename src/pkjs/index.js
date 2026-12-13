@@ -74,10 +74,14 @@ var state = {
   markReadInFlight: {},
   markReadDone: {},
   clearInFlight: {},
-  permissionPending: false,
+  permissionPending: Object.create(null),
+  displayedPermission: '',
+  permissionFrame: null,
   errors: {},
   known: readObject(KEY_KNOWN, {}),
   knownDirty: false,
+  unviewedDirty: false,
+  viewedDirty: false,
   unviewed: readObject(KEY_UNVIEWED, {}),
   viewedReply: readObject(KEY_VIEWED_REPLY, {}),
   previousActive: Object.create(null),
@@ -818,6 +822,12 @@ function replyGroupQueuedFor(sessionId, except) {
 
 function sendReplyFailureNotice(group) {
   group.notified = true;
+  if (group.question) {
+    state.flow = null;
+    sendMessageDetail(group.sessionId, group.title, 'Question',
+      'Question interrupted. Reopen the session to retry.');
+    return;
+  }
   // A detail message clears any reply header still waiting for chunks, so the watch cannot
   // complete an old transfer with another message's tail and mark the wrong message read.
   sendMessageDetail(group.sessionId, group.title, group.status,
@@ -829,7 +839,8 @@ function flushPendingReplyFailure() {
   if (!pending) return;
   var group = pending.group;
   if (group.closed || state.detailSession !== pending.sessionId ||
-      state.detailKind !== 'reply' || state.detailGeneration !== pending.generation ||
+      state.detailKind !== (group.question ? 'question' : 'reply') ||
+      state.detailGeneration !== pending.generation ||
       replyGroupQueuedFor(pending.sessionId, group)) {
     state.pendingReplyFailure = null;
     return;
@@ -841,7 +852,8 @@ function flushPendingReplyFailure() {
 
 function notifyReplyFailure(group) {
   if (!group || group.closed || group.notified) return;
-  if (state.detailSession !== group.sessionId || state.detailKind !== 'reply') return;
+  if (state.detailSession !== group.sessionId ||
+      state.detailKind !== (group.question ? 'question' : 'reply')) return;
   // A newer group for this session is already queued and will replace any stranded header.
   if (replyGroupQueuedFor(group.sessionId, group)) return;
   if (sendQueue.length >= MAX_SEND_QUEUE) {
@@ -892,6 +904,10 @@ function enqueueReplyGroup(plan, reply) {
     messages.push({ session_id: group.sessionId, reply_index: index, reply_chunk: chunk });
   });
   messages.push(plan.end);
+  enqueueDetailFrames(messages, group);
+}
+
+function enqueueDetailFrames(messages, group) {
   messages.forEach(function (message) {
     sendQueue.push(message);
     rememberReplyFrame(message, group);
@@ -1029,6 +1045,10 @@ function pump() {
   try {
     Pebble.sendAppMessage(message, function () {
       sending = false;
+      if (message === state.permissionFrame) {
+        state.displayedPermission = message.permission_request_id;
+        state.permissionFrame = null;
+      }
       var transfer = takeListTransfer(message);
       if (transfer) {
         transfer.acked++;
@@ -1152,17 +1172,33 @@ function pruneKnown() {
   }
 }
 
+function persistAttention() {
+  if (state.unviewedDirty) {
+    var ids = Object.keys(state.unviewed);
+    // Discard orphaned history before dropping any currently listed completion.
+    var excess = ids.length - KNOWN_LIMIT;
+    for (var i = 0; excess > 0 && i < ids.length; i++) {
+      var id = ids[i];
+      if (state.known[id] || chatFor(id) || state.chatStatus[id] || activeFor(id)) continue;
+      delete state.unviewed[id];
+      excess--;
+    }
+    if (writeObject(KEY_UNVIEWED, state.unviewed)) state.unviewedDirty = false;
+  }
+  if (state.viewedDirty && writeObject(KEY_VIEWED_REPLY, state.viewedReply)) state.viewedDirty = false;
+}
+
 function markUnviewed(id) {
   if (!id) return;
   if (state.unviewed[id]) return;
   state.unviewed[id] = true;
-  writeObject(KEY_UNVIEWED, state.unviewed);
+  state.unviewedDirty = true;
 }
 
 function clearUnviewed(id) {
   if (!id || !state.unviewed[id]) return;
   delete state.unviewed[id];
-  writeObject(KEY_UNVIEWED, state.unviewed);
+  state.unviewedDirty = true;
 }
 
 function clearAttentionFor(id) {
@@ -1183,7 +1219,7 @@ function markReplyViewed(id, messageId) {
     ids.sort(function (a, b) { return state.viewedReply[a] < state.viewedReply[b] ? -1 : 1; });
     delete state.viewedReply[ids[0]];
   }
-  writeObject(KEY_VIEWED_REPLY, state.viewedReply);
+  state.viewedDirty = true;
 }
 
 function countAttention(sessions) {
@@ -1525,6 +1561,7 @@ function sendList(force, attempt) {
 }
 
 function rebuild(force) {
+  persistAttention();
   sendList(!!force);
 }
 
@@ -1795,20 +1832,23 @@ function startPermission(sessionId) {
   var resources = entry.resources || '[]';
   var text = 'Action: ' + entry.action + '\n\nResources:\n' + resources;
   if (entry.message) text += '\n\n' + entry.message;
-  if (resources.length > 120 || text.length > 240) {
-    sendMessageDetail(sessionId, nameFor(sessionId), 'Permission',
-      'This permission request is too large to review on the watch. Open OpenCode on the phone or computer.');
-    return true;
-  }
-  state.detailKind = 'permission';
-  enqueue({
+  var frame = {
     detail_kind: 4,
     session_id: sessionId,
     detail_title: nameFor(sessionId),
     detail_status: entry.action,
     detail_text: text,
     permission_request_id: entry.requestId
-  });
+  };
+  if (resources.length > 120 || text.length > 240 ||
+      utf8ByteLength(entry.requestId) >= 128 || !frameFitsInbox(frame)) {
+    sendMessageDetail(sessionId, nameFor(sessionId), 'Permission',
+      'This permission request is too large to review on the watch. Open OpenCode on the phone or computer.');
+    return true;
+  }
+  state.detailKind = 'permission';
+  state.permissionFrame = frame;
+  enqueue(frame);
   return true;
 }
 
@@ -1985,6 +2025,7 @@ function applyReply(envelope, fromDetail, readRevision, expectedSessionId) {
   rememberSession(sessionId, entry.title, entry.updated);
   persistKnown();
   markReplyEntryAttention(entry);
+  persistAttention();
   if (!fromDetail) maybeUpdateOpenReply(entry);
 }
 
@@ -2284,8 +2325,7 @@ function promptChoices(flow) {
     choices.push({ label: 'No', value: false });
   } else if (field.type === 'multiselect') {
     var selected = multiSelected(flow, field.key);
-    (field.options || []).forEach(function (option, index) {
-      if (index >= MAX_CHOICES - 1) return;
+    (field.options || []).forEach(function (option) {
       choices.push({
         label: typeof option.label === 'string' ? option.label : option.value,
         value: option.value,
@@ -2320,7 +2360,7 @@ function sendQuestionPrompt(notice) {
   var descriptionChunks = unicodeChunks(description, 120, 120);
 
   state.detailKind = 'question';
-  enqueue({
+  var messages = [{
     detail_kind: 2,
     session_id: flow.sessionId,
     question_title: String(flow.form.title).slice(0, 80),
@@ -2329,26 +2369,34 @@ function sendQuestionPrompt(notice) {
     question_description_count: descriptionChunks.length,
     question_count: choices.length,
     question_multi: field.type === 'multiselect' ? 1 : 0
-  });
+  }];
   descriptionChunks.forEach(function (chunk, index) {
-    enqueue({
+    messages.push({
       session_id: flow.sessionId,
       question_description_index: index,
       question_description_chunk: chunk
     });
   });
   choices.forEach(function (choice, index) {
-    enqueue({
+    messages.push({
       session_id: flow.sessionId,
       choice_index: index,
       choice_label: String(choice.label).slice(0, 54),
       choice_flags: (choice.selected ? 1 : 0) | (choice.done ? 2 : 0)
     });
   });
-  enqueue({ session_id: flow.sessionId, question_end: 1 });
+  messages.push({ session_id: flow.sessionId, question_end: 1, question_count: choices.length });
+  if (messages.length > MAX_SEND_QUEUE || !messages.every(frameFitsInbox)) {
+    state.flow = null;
+    sendMessageDetail(flow.sessionId, flow.form.title, 'Desktop only',
+      'This question is too large for the watch. Answer it in OpenCode.');
+    return;
+  }
+  state.pendingReplyFailure = null;
+  enqueueDetailFrames(messages, { question: true, sessionId: flow.sessionId, title: flow.form.title });
 }
 
-function advanceFlow() {
+function advanceFlow(userAnswered) {
   var flow = state.flow;
   if (!flow) return;
 
@@ -2377,12 +2425,25 @@ function advanceFlow() {
       flow.fieldIndex++;
       continue;
     }
+    if ((kind === 'multi' && field.options.length >= MAX_CHOICES) ||
+        (kind === 'single' && field.options.length > MAX_CHOICES)) {
+      state.flow = null;
+      sendMessageDetail(flow.sessionId, flow.form.title, 'Desktop only',
+        'Too many choices for the watch. Answer this question in OpenCode.');
+      return;
+    }
     flow.field = field;
     sendQuestionPrompt();
     return;
   }
 
-  submitFlow();
+  if (userAnswered) {
+    submitFlow();
+  } else {
+    state.flow = null;
+    sendMessageDetail(flow.sessionId, flow.form.title, 'Desktop only',
+      'This question has no watch choices. Answer it in OpenCode.');
+  }
 }
 
 function submitFlow() {
@@ -2428,10 +2489,20 @@ function submitFlow() {
   });
 }
 
-function decidePermission(sessionId, requestId, decision) {
-  if (state.permissionPending) return;
-  state.permissionPending = true;
+function decidePermission(sessionId, requestId, choice) {
+  if (state.detailSession !== sessionId) return;
   var detailGeneration = state.detailGeneration;
+  var key = JSON.stringify([sessionId, requestId]);
+  if (state.detailKind !== 'permission' || requestId !== state.displayedPermission ||
+      (choice !== 0 && choice !== 1) || state.permissionPending[key]) {
+    enqueueScopedReceipt({ result_ok: 0, result_text: state.permissionPending[key] ?
+      'Decision already pending. Check OpenCode.' : 'Invalid permission decision. Reopen the request.',
+      session_id: sessionId }, sessionId, detailGeneration);
+    return;
+  }
+  var decision = choice === 1 ? 'reject' : 'once';
+  state.displayedPermission = '';
+  state.permissionPending[key] = true;
   Promise.resolve().then(function () {
     return Pebble.invokeAction({
       plugin: activePluginUuid,
@@ -2443,7 +2514,7 @@ function decidePermission(sessionId, requestId, decision) {
       }
     });
   }).then(function (result) {
-    state.permissionPending = false;
+    delete state.permissionPending[key];
     if (state.permissions[sessionId]) {
       state.permissions[sessionId] = state.permissions[sessionId].filter(function (entry) {
         return entry.requestId !== requestId;
@@ -2464,7 +2535,7 @@ function decidePermission(sessionId, requestId, decision) {
     }
     rebuild(true);
   }).catch(function (error) {
-    state.permissionPending = false;
+    delete state.permissionPending[key];
     if (state.detailSession === sessionId && state.detailGeneration === detailGeneration) {
       enqueueScopedReceipt({ result_ok: 0, result_text: sendErrorText(error), session_id: sessionId },
         sessionId, detailGeneration);
@@ -2483,10 +2554,23 @@ function markSessionRead(sessionId, messageId) {
   }
 }
 
+var autoPending = 0;
+var autoFlushTimer = null;
+var autoChanged = false;
+
+function flushAutoReads() {
+  if (autoFlushTimer !== null) clearTimeout(autoFlushTimer);
+  autoFlushTimer = null;
+  if (!autoChanged) return;
+  autoChanged = false;
+  rebuild();
+}
+
 function autoMarkRead(sessionId, messageId) {
   var key = 'auto|' + sessionId + '|' + (messageId || '');
   if (state.markReadInFlight[key] || state.markReadDone[key]) return;
   state.markReadInFlight[key] = true;
+  autoPending++;
   var args = { session_id: sessionId };
   if (messageId) args.message_id = messageId;
   Promise.resolve().then(function () {
@@ -2496,15 +2580,18 @@ function autoMarkRead(sessionId, messageId) {
       args: args
     });
   }).then(function () {
-    state.markReadInFlight[key] = false;
     state.markReadDone[key] = true;
     var doneKeys = Object.keys(state.markReadDone);
     if (doneKeys.length > 100) delete state.markReadDone[doneKeys[0]];
     markSessionRead(sessionId, messageId);
-    rebuild(true);
+    autoChanged = true;
   }).catch(function (error) {
-    state.markReadInFlight[key] = false;
     log('auto mark read failed: ' + errorCode(error));
+  }).then(function () {
+    delete state.markReadInFlight[key];
+    autoPending--;
+    if (!autoPending) flushAutoReads();
+    else if (autoChanged && autoFlushTimer === null) autoFlushTimer = setTimeout(flushAutoReads, 500);
   });
 }
 
@@ -2679,7 +2766,7 @@ function selectChoice(index) {
       flow.answers[field.key] = selected;
       flow.fieldIndex++;
       flow.field = null;
-      advanceFlow();
+      advanceFlow(true);
       return;
     }
     var selectedMap = multiSelected(flow, field.key);
@@ -2700,12 +2787,14 @@ function selectChoice(index) {
   flow.answers[field.key] = choice.value;
   flow.fieldIndex++;
   flow.field = null;
-  advanceFlow();
+  advanceFlow(true);
 }
 
 // ---------------------------------------------------------------- detail lifecycle
 
 function openDetail(sessionId) {
+  state.permissionFrame = null;
+  state.displayedPermission = '';
   state.detailGeneration += 1;
   state.pendingReplyFailure = null;
   state.detailSession = sessionId;
@@ -3368,6 +3457,7 @@ function beginPromptUpload(payload) {
   }
   state.promptUpload = {
     sessionId: sessionId,
+    replyId: (replyEntryFor(sessionId) || {}).messageId || '',
     generation: state.detailSession === sessionId ? state.detailGeneration : null,
     delivery: Number(payload.send_delivery) === 1 ? 'steer' : 'queue',
     count: count,
@@ -3432,9 +3522,13 @@ function finishPromptUpload() {
       enqueueScopedReceipt({ send_ok: 1, send_result_text: text, session_id: sessionId },
         sessionId, generation);
     }
-    clearAttentionFor(sessionId);
     var entry = replyEntryFor(sessionId);
-    if (entry && entry.messageId && entry.complete) markReplyViewed(sessionId, entry.messageId);
+    var status = state.chatStatus[sessionId];
+    if (((entry && entry.messageId) || '') === upload.replyId &&
+        (!status || !status.messageId || status.messageId === upload.replyId)) {
+      clearAttentionFor(sessionId);
+      if (entry && entry.complete) markReplyViewed(sessionId, upload.replyId);
+    }
     rebuild(true);
   }).catch(function (error) {
     if (resultIsLive()) {
@@ -3487,7 +3581,7 @@ function handleWatchMessage(payload) {
   }
   if (payload.permission_decision && payload.session_id && payload.permission_request_id) {
     decidePermission(String(payload.session_id), String(payload.permission_request_id),
-      Number(payload.permission_choice) === 1 ? 'reject' : 'once');
+      payload.permission_choice);
   }
   if (payload.detail_close && payload.session_id) {
     var closedSession = String(payload.session_id);

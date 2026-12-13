@@ -274,6 +274,12 @@ static bool oc_reply_chunk_accepts(int expected, int next, int index) {
   return expected > 0 && index >= 0 && index < expected && index == next;
 }
 
+static bool oc_question_complete(int expected, int received, int end_count,
+                                 int descriptions, int chunks) {
+  return expected <= MAX_CHOICES && expected == end_count &&
+         oc_reply_transfer_complete(expected, received) && descriptions == chunks;
+}
+
 #ifndef OC_STATUS_ANIMATION_TEST
 
 #include <pebble.h>
@@ -351,7 +357,19 @@ static bool s_detail_visible;
 static bool s_detail_header_single;
 static bool s_answer_pending;
 static int s_detail_mode = DETAIL_REPLY;
+#ifdef PBL_PLATFORM_APLITE
+// Aplite leaves the text view before displaying choices and never returns to that
+// text. Share the storage without reducing either the reply or choice capacity.
+static union {
+  Choice choices[MAX_CHOICES];
+  char reply[REPLIES_BUFFER_SIZE];
+} s_detail_storage;
+#define s_choices s_detail_storage.choices
+#define s_reply_buffer s_detail_storage.reply
+#else
 static Choice s_choices[MAX_CHOICES];
+static char s_reply_buffer[REPLIES_BUFFER_SIZE];
+#endif
 static int s_choice_count;
 static int s_question_expected;
 static bool s_question_multi;
@@ -375,7 +393,6 @@ static int s_marquee_offset;
 static uint32_t s_marquee_text_version;
 static OcMarqueeMetrics s_marquee_metrics;
 #endif
-static char s_reply_buffer[REPLIES_BUFFER_SIZE];
 typedef char reply_buffer_capacity_must_match[
     (sizeof(s_reply_buffer) - 1 == REPLY_CAPACITY_BYTES) ? 1 : -1];
 static size_t s_reply_len;
@@ -1265,6 +1282,9 @@ static void detail_scroll_frame(bool below_prompt) {
 }
 
 static void detail_show_reply_mode(void) {
+#ifdef PBL_PLATFORM_APLITE
+  s_choice_count = 0;
+#endif
 #ifndef PBL_PLATFORM_APLITE
   question_marquee_stop();
   s_answer_detail_choice = -1;
@@ -1317,13 +1337,38 @@ static void detail_show_question_text_mode(void) {
 }
 #endif
 
+static void cancel_result_timer(void) {
+  if (s_result_timer) app_timer_cancel(s_result_timer);
+  s_result_timer = NULL;
+}
+
 static void detail_error(const char *text) {
+  cancel_result_timer();
+  s_reply_expected = 0;
+  s_answer_pending = false;
   s_send_pending = false;
   s_prompt_uploading = false;
   if (!s_detail_open) return;
   detail_show_reply_mode();
   set_detail_header(s_detail_name[0] ? s_detail_name : "Session", "");
   show_reply_text(text);
+}
+
+static void action_timeout(void *data) {
+  s_result_timer = NULL;
+  detail_error(s_answer_pending || s_send_pending ?
+               "Outcome unknown. Check OpenCode before retrying." : "Question incomplete.");
+}
+
+static void await_result(void) {
+  cancel_result_timer();
+  s_result_timer = app_timer_register(45000, action_timeout, NULL);
+  if (!s_result_timer) action_timeout(NULL);
+}
+
+static void send_action(void) {
+  if (app_message_outbox_send() == APP_MSG_OK) await_result();
+  else detail_error("Could not send.");
 }
 
 #ifndef PBL_PLATFORM_APLITE
@@ -1369,6 +1414,7 @@ static void detail_show_permission_mode(void) {
 
 static void detail_show_permission_decision(void) {
   s_detail_mode = DETAIL_PERMISSION_DECISION;
+  text_layer_set_text(s_detail_text, "");
 #ifndef PBL_PLATFORM_APLITE
   question_marquee_stop();
   detail_hide_answer_layers();
@@ -1608,12 +1654,9 @@ static void send_answer(int index) {
     dict_write_uint8(out, MESSAGE_KEY_answer_req, 1);
     dict_write_cstring(out, MESSAGE_KEY_session_id, s_detail_session);
     dict_write_uint8(out, MESSAGE_KEY_choice_index, (uint8_t)index);
-    app_message_outbox_send();
+    send_action();
   } else {
-    s_answer_pending = false;
-    detail_show_reply_mode();
-    set_detail_header(s_detail_name[0] ? s_detail_name : "Session", "");
-    show_reply_text("Could not send the answer. Press Back and try again.");
+    detail_error("Could not send.");
   }
 }
 
@@ -1630,15 +1673,14 @@ static void send_permission_decision(int row) {
 
   DictionaryIterator *out;
   if (app_message_outbox_begin(&out) != APP_MSG_OK) {
-    s_answer_pending = false;
-    detail_error("Could not send the permission decision.");
+    detail_error("Could not send.");
     return;
   }
   dict_write_uint8(out, MESSAGE_KEY_permission_decision, 1);
   dict_write_cstring(out, MESSAGE_KEY_session_id, s_detail_session);
   dict_write_cstring(out, MESSAGE_KEY_permission_request_id, s_permission_request_id);
   dict_write_uint8(out, MESSAGE_KEY_permission_choice, (uint8_t)(row == 1 ? 0 : 1));
-  app_message_outbox_send();
+  send_action();
 }
 
 #ifndef PBL_PLATFORM_APLITE
@@ -1734,7 +1776,7 @@ static void choices_select(MenuLayer *menu_layer, MenuIndex *cell_index, void *d
 }
 
 static void choices_select_long(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
-  if (!choices_question_mode()) return;
+  if (!choices_question_mode() || !s_choice_count || s_answer_pending) return;
   if (cell_index->row == 0) {
     detail_show_question_text_mode();
     return;
@@ -1929,10 +1971,7 @@ static void detail_window_unload(Window *window) {
     dict_write_cstring(out, MESSAGE_KEY_session_id, s_detail_session);
     app_message_outbox_send();
   }
-  if (s_result_timer) {
-    app_timer_cancel(s_result_timer);
-    s_result_timer = NULL;
-  }
+  cancel_result_timer();
   text_layer_destroy(s_detail_header);
   s_detail_header = NULL;
   layer_destroy(s_detail_status_layer);
@@ -2070,7 +2109,7 @@ static void send_next_prompt_message(void) {
     return;
   }
 
-  app_message_outbox_send();
+  send_action();
 }
 
 static void start_prompt_upload(void) {
@@ -2102,10 +2141,6 @@ static void outbox_sent(DictionaryIterator *iter, void *context) {
     return;
   }
   send_next_prompt_message();
-}
-
-static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
-  if (s_prompt_uploading) prompt_fail("Could not send the reply.");
 }
 
 static const char *dictation_error_text(DictationSessionStatus status) {
@@ -2145,6 +2180,7 @@ static void dictation_callback(DictationSession *session, DictationSessionStatus
 
 static void handle_send_result(DictionaryIterator *iter) {
   if (!s_detail_open || !s_send_pending || !detail_matches(iter)) return;
+  cancel_result_timer();
   int ok = tuple_int(iter, MESSAGE_KEY_send_ok, 0);
   const char *text = tuple_string(iter, MESSAGE_KEY_send_result_text,
                                   ok ? "Reply sent." : "Could not send the reply.");
@@ -2155,6 +2191,15 @@ static void handle_send_result(DictionaryIterator *iter) {
   show_incoming_text(text);
 }
 #endif
+
+static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
+  if (!s_detail_open || (!s_answer_pending && !s_prompt_uploading)) return;
+  if (s_prompt_uploading || tuple_present(iter, MESSAGE_KEY_answer_req) ||
+      tuple_present(iter, MESSAGE_KEY_permission_decision)) {
+    cancel_result_timer();
+    action_timeout(NULL);
+  }
+}
 
 static __attribute__((noinline)) void append_reply_chunk(const char *chunk) {
   if (!chunk || !chunk[0]) return;
@@ -2555,6 +2600,11 @@ static __attribute__((noinline)) void handle_detail(DictionaryIterator *iter) {
   s_reply_expected = 0;
 
   if (kind == DETAIL_QUESTION) {
+    text_layer_set_text(s_detail_text, "");
+    await_result();
+    if (!s_result_timer) return;
+    // Reply and question transfers are mutually exclusive. Keep choices hidden until commit.
+    s_reply_next = 0;
     s_detail_message_id[0] = '\0';
     s_permission_request_id[0] = '\0';
     copy_clean(s_question_title, sizeof(s_question_title),
@@ -2597,6 +2647,10 @@ static __attribute__((noinline)) void handle_detail(DictionaryIterator *iter) {
   }
 
   if (kind == DETAIL_MESSAGE) {
+    if (!s_send_pending) {
+      cancel_result_timer();
+      s_answer_pending = false;
+    }
     s_detail_message_id[0] = '\0';
     s_permission_request_id[0] = '\0';
     const char *text = tuple_string(iter, MESSAGE_KEY_detail_text,
@@ -2676,7 +2730,11 @@ static void handle_question_description(DictionaryIterator *iter) {
   if (!s_detail_open || s_detail_mode != DETAIL_QUESTION || !detail_matches(iter)) return;
   int index = tuple_int(iter, MESSAGE_KEY_question_description_index, -1);
   const char *chunk = tuple_string(iter, MESSAGE_KEY_question_description_chunk, NULL);
-  if (index != s_question_description_next || !chunk) return;
+  if (index != s_question_description_next || !chunk ||
+      strlen(chunk) + s_question_description_len >= sizeof(s_question_description)) {
+    detail_error("Question incomplete.");
+    return;
+  }
   append_question_description(chunk);
   s_question_description_next++;
   question_marquee_text_changed();
@@ -2700,20 +2758,33 @@ static void handle_choice_detail(DictionaryIterator *iter) {
 static void handle_choice(DictionaryIterator *iter) {
   if (!s_detail_open || s_detail_mode != DETAIL_QUESTION || !detail_matches(iter)) return;
   int index = tuple_int(iter, MESSAGE_KEY_choice_index, -1);
-  if (index < 0 || index >= MAX_CHOICES) return;
+  if (index >= MAX_CHOICES || !oc_reply_chunk_accepts(s_question_expected, s_reply_next, index)) {
+    detail_error("Question incomplete.");
+    return;
+  }
   copy_clean(s_choices[index].label, sizeof(s_choices[index].label),
              tuple_string(iter, MESSAGE_KEY_choice_label, ""), true);
   int flags = tuple_int(iter, MESSAGE_KEY_choice_flags, 0);
   s_choices[index].selected = (flags & 1) != 0;
   s_choices[index].done = (flags & 2) != 0;
-  if (index + 1 > s_choice_count) s_choice_count = index + 1;
+  s_reply_next++;
 }
 
 static void handle_question_end(DictionaryIterator *iter) {
   if (!s_detail_open || s_detail_mode != DETAIL_QUESTION || !detail_matches(iter)) return;
-  int expected = tuple_int(iter, MESSAGE_KEY_question_count, s_choice_count);
-  if (expected < 0) expected = 0;
-  if (expected > MAX_CHOICES) expected = MAX_CHOICES;
+  if (!s_question_expected && s_choice_count) return;
+  int expected = tuple_int(iter, MESSAGE_KEY_question_count, s_question_expected);
+  int descriptions = 0, chunks = 0;
+#ifndef PBL_PLATFORM_APLITE
+  descriptions = s_question_description_expected;
+  chunks = s_question_description_next;
+#endif
+  if (!oc_question_complete(s_question_expected, s_reply_next, expected, descriptions, chunks)) {
+    detail_error("Question incomplete.");
+    return;
+  }
+  cancel_result_timer();
+  s_question_expected = 0;
   s_choice_count = expected;
   s_answer_pending = false;
   if (s_choice_menu) menu_layer_reload_data(s_choice_menu);
@@ -2725,7 +2796,8 @@ static void handle_question_end(DictionaryIterator *iter) {
 static __attribute__((noinline)) void handle_result(DictionaryIterator *iter) {
   int ok = tuple_int(iter, MESSAGE_KEY_result_ok, 0);
   const char *text = tuple_string(iter, MESSAGE_KEY_result_text, "");
-  if (!s_detail_open || !s_detail_header || !detail_matches(iter)) return;
+  if (!s_detail_open || !s_answer_pending || !s_detail_header || !detail_matches(iter)) return;
+  cancel_result_timer();
   s_answer_pending = false;
 
   if (ok) {
@@ -2733,7 +2805,6 @@ static __attribute__((noinline)) void handle_result(DictionaryIterator *iter) {
     set_detail_header(s_detail_name[0] ? s_detail_name : "Session", "");
     show_incoming_text(text && text[0] ? text : "OpenCode accepted the answer.");
     vibes_short_pulse();
-    if (s_result_timer) app_timer_cancel(s_result_timer);
     s_result_timer = app_timer_register(1100, result_pop, NULL);
   } else {
     detail_show_reply_mode();
@@ -2918,8 +2989,8 @@ static void init(void) {
   app_message_register_inbox_dropped(inbox_dropped);
 #ifndef PBL_PLATFORM_APLITE
   app_message_register_outbox_sent(outbox_sent);
-  app_message_register_outbox_failed(outbox_failed);
 #endif
+  app_message_register_outbox_failed(outbox_failed);
   app_message_open(APP_MESSAGE_INBOX_SIZE, APP_MESSAGE_OUTBOX_SIZE);
   app_focus_service_subscribe_handlers((AppFocusHandlers){
     .will_focus = app_focus_will_change,
